@@ -1,10 +1,14 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const { sql } = require('kysely');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorize } = require('../middleware/auth');
+const {
+  BillingError, sendBillingError, lockRequest, createInvoice, loadInvoice, money,
+} = require('../utils/billing');
 const conflictResolution = require('../middleware/conflictResolution');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -19,10 +23,6 @@ async function tenantRefExists(tenantId, table, id) {
     .where('tenant_id', '=', tenantId)
     .executeTakeFirst();
   return !!row;
-}
-
-function escapeIlike(str) {
-  return String(str).replace(/([\\%_])/g, '\\$1');
 }
 
 const SORT_FIELDS_MAP = {
@@ -42,7 +42,6 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('treatment_plans')
       .select('treatment_plans.id')
@@ -50,8 +49,8 @@ router.get('/search', async (req, res, next) => {
       .where('treatment_plans.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('treatment_plans.plan_name', 'ilike', `%${sanitized}%`),
-          eb('patients.full_name', 'ilike', `%${sanitized}%`),
+          foldedMatch('treatment_plans.plan_name', query),
+          foldedMatch('patients.full_name', query),
         ])
       )
       .limit(20)
@@ -88,7 +87,7 @@ router.get('/',
       }
 
       if (search) {
-        query = query.where('treatment_plans.plan_name', 'ilike', `%${escapeIlike(search)}%`);
+        query = query.where(foldedMatch('treatment_plans.plan_name', search));
       }
 
       if (pag.paginate) {
@@ -144,6 +143,8 @@ router.get('/batch',
           'treatment_plans.description',
           'treatment_plans.status_key',
           'treatment_plans.estimated_total_dzd',
+          'treatment_plans.billing_mode',
+          'treatment_plans.agreed_total_dzd',
           'treatment_plans.notes',
           'treatment_plans.created_by',
           'treatment_plans.created_at',
@@ -239,6 +240,8 @@ router.post('/',
   body('plan_name').trim().notEmpty(),
   body('description').optional().isString(),
   body('estimated_total_dzd').optional().isFloat({ min: 0 }),
+  body('billing_mode').optional().isIn(['per_act', 'package']),
+  body('agreed_total_dzd').optional({ values: 'null' }).isFloat({ min: 0 }),
   async (req, res, next) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -246,7 +249,7 @@ router.post('/',
     }
 
     try {
-      const { patient_id, plan_name, description, estimated_total_dzd } = req.body;
+      const { patient_id, plan_name, description, estimated_total_dzd, billing_mode, agreed_total_dzd } = req.body;
 
       if (!(await tenantRefExists(req.tenantId, 'patients', patient_id))) {
         return res.status(400).json({ error: 'validation.error', details: 'patient_id is invalid' });
@@ -260,6 +263,8 @@ router.post('/',
           plan_name,
           description: description || null,
           estimated_total_dzd: estimated_total_dzd || 0,
+          billing_mode: billing_mode || 'per_act',
+          agreed_total_dzd: agreed_total_dzd ?? null,
           created_by: req.user.id,
         })
         .returningAll()
@@ -292,6 +297,8 @@ router.patch('/:id',
     'plan.status.completed', 'plan.status.cancelled'
   ]),
   body('estimated_total_dzd').optional().isFloat({ min: 0 }),
+  body('billing_mode').optional().isIn(['per_act', 'package']),
+  body('agreed_total_dzd').optional({ values: 'null' }).isFloat({ min: 0, max: 100000000 }),
   async (req, res, next) => {
     try {
       const errors = validationResult(req);
@@ -312,8 +319,18 @@ router.patch('/:id',
 
       if (res.conflictCheck(current)) return;
 
-      const { plan_name, description, status_key, estimated_total_dzd } = req.body;
+      const { plan_name, description, status_key, estimated_total_dzd, billing_mode, agreed_total_dzd } = req.body;
       const updateData = {};
+      const modeChanged = billing_mode !== undefined && billing_mode !== current.billing_mode;
+      const totalChanged = agreed_total_dzd !== undefined &&
+        Number(agreed_total_dzd ?? 0) !== Number(current.agreed_total_dzd ?? 0);
+      if (modeChanged || totalChanged) {
+        if (await livePlanInvoice(db, req.tenantId, current.id)) {
+          return res.status(400).json({ error: 'plan.error.already_invoiced' });
+        }
+        if (billing_mode !== undefined) updateData.billing_mode = billing_mode;
+        if (agreed_total_dzd !== undefined) updateData.agreed_total_dzd = agreed_total_dzd;
+      }
       if (plan_name !== undefined) updateData.plan_name = plan_name;
       if (description !== undefined) updateData.description = description;
       if (status_key !== undefined) updateData.status_key = status_key;
@@ -346,6 +363,81 @@ router.patch('/:id',
       res.json(plan);
     } catch (error) {
       next(error);
+    }
+  }
+);
+
+async function livePlanInvoice(executor, tenantId, planId) {
+  return executor
+    .selectFrom('invoices')
+    .select('id')
+    .where('tenant_id', '=', tenantId)
+    .where('plan_id', '=', planId)
+    .where('payment_status_key', '!=', 'invoice.status.cancelled')
+    .executeTakeFirst();
+}
+
+// POST /:id/invoice - the single invoice of a package plan (instalments are payments on it)
+router.post('/:id/invoice',
+  authorize('auth.role.admin', 'auth.role.receptionist'),
+  param('id').isUUID(),
+  body('client_request_id').isUUID(),
+  body('discount_dzd').optional().isFloat({ min: 0 }),
+  body('payment').optional({ values: 'null' }).isObject(),
+  body('payment.amount_dzd').optional().isFloat({ min: 0 }),
+  body('payment.payment_method_key').optional().isString(),
+  async (req, res, next) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ error: 'validation.error', details: errors.array() });
+    }
+    try {
+      const requestId = req.body.client_request_id;
+      const outcome = await db.transaction().execute(async (trx) => {
+        await lockRequest(trx, req.tenantId, requestId);
+        const previous = await trx
+          .selectFrom('invoices')
+          .select('id')
+          .where('tenant_id', '=', req.tenantId)
+          .where('client_request_id', '=', requestId)
+          .executeTakeFirst();
+        if (previous) return { replayed: true, invoice: await loadInvoice(trx, req.tenantId, previous.id) };
+
+        const plan = await trx
+          .selectFrom('treatment_plans')
+          .selectAll()
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!plan) throw new BillingError('plan.error.not_found', 404);
+        if (plan.billing_mode !== 'package' || money(plan.agreed_total_dzd) <= 0) {
+          throw new BillingError('plan.error.not_a_package');
+        }
+        if (await livePlanInvoice(trx, req.tenantId, plan.id)) {
+          throw new BillingError('plan.error.already_invoiced', 409);
+        }
+        const invoice = await createInvoice(trx, {
+          tenantId: req.tenantId,
+          userId: req.user.id,
+          patientId: plan.patient_id,
+          lines: [{ description: plan.plan_name, quantity: 1, unit_price_dzd: money(plan.agreed_total_dzd) }],
+          discount: req.body.discount_dzd || 0,
+          planId: plan.id,
+          requestId,
+          payment: req.body.payment,
+        });
+        return { replayed: false, invoice };
+      });
+      if (!outcome.replayed && req.audit) {
+        await req.audit.log({
+          action: 'CREATE', entityType: 'invoices', entityId: outcome.invoice.id,
+          tenantId: req.tenantId, newValues: outcome.invoice,
+        }, db);
+      }
+      res.status(outcome.replayed ? 200 : 201).json(outcome.invoice);
+    } catch (error) {
+      if (!sendBillingError(res, error)) next(error);
     }
   }
 );
@@ -418,6 +510,8 @@ router.post('/:id/treatments',
           'treatment_plans.description',
           'treatment_plans.status_key',
           'treatment_plans.estimated_total_dzd',
+          'treatment_plans.billing_mode',
+          'treatment_plans.agreed_total_dzd',
           'treatment_plans.notes',
           'treatment_plans.created_by',
           'treatment_plans.created_at',

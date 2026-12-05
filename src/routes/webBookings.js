@@ -162,11 +162,40 @@ router.get('/:id', param('id').isUUID(), async (req, res, next) => {
   }
 });
 
+// GET /:id/matches - existing patients sharing the booking's phone number
+router.get('/:id/matches', param('id').isUUID(), async (req, res, next) => {
+  if (!validationResult(req).isEmpty()) {
+    return res.status(400).json({ error: 'validation.error' });
+  }
+  try {
+    const booking = await db
+      .selectFrom('web_bookings')
+      .select(['phone'])
+      .where('id', '=', req.params.id)
+      .where('tenant_id', '=', req.tenantId)
+      .executeTakeFirst();
+    if (!booking) {
+      return res.status(404).json({ error: 'web_booking.error.not_found' });
+    }
+    const rows = await db
+      .selectFrom('patients')
+      .select(['id', 'patient_code', 'full_name', 'date_of_birth', 'phone'])
+      .where('tenant_id', '=', req.tenantId)
+      .where('phone', '=', booking.phone)
+      .orderBy('full_name')
+      .execute();
+    res.json(rows);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // POST /:id/approve - Approve web booking and create official patient & appointment
 router.post(
   '/:id/approve',
   param('id').isUUID(),
   body('patient_id').optional().isUUID(),
+  body('create_new').optional().isBoolean(),
   body('dentist_id').optional().isUUID(),
   body('category_id').optional().isUUID(),
   body('notes').optional().isString(),
@@ -213,13 +242,22 @@ router.post(
             throw new Error('patient.error.not_found');
           }
         } else {
-          // Check if patient with identical phone exists in tenant
-          patientToUse = await trx
+          // Phones can be shared by a family: with several matches staff must choose.
+          const matches = req.body.create_new ? [] : await trx
             .selectFrom('patients')
             .selectAll()
             .where('phone', '=', booking.phone)
             .where('tenant_id', '=', req.tenantId)
-            .executeTakeFirst();
+            .orderBy('full_name')
+            .execute();
+          if (matches.length > 1) {
+            const err = new Error('MULTIPLE_PATIENTS');
+            err.candidates = matches.map((p) => ({
+              id: p.id, patient_code: p.patient_code, full_name: p.full_name, date_of_birth: p.date_of_birth
+            }));
+            throw err;
+          }
+          patientToUse = matches[0];
 
           if (!patientToUse) {
             // Generate next sequential patient code PAT-YYYY-XXXX
@@ -312,6 +350,9 @@ router.post(
 
       res.json(result);
     } catch (err) {
+      if (err.candidates) {
+        return res.status(409).json({ error: 'web_booking.error.multiple_patients', candidates: err.candidates });
+      }
       if (err.code === '23505') {
         return res.status(409).json({ error: 'appointment.error.slot_conflict' });
       }

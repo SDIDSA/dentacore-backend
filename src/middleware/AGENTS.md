@@ -19,6 +19,7 @@ Express middleware pipeline — authentication, authorization, audit logging, ra
 - Audit logger skips non-mutation methods (GET/HEAD/OPTIONS)
 - **Conflict check never compares a raw client clock with server time (durable)**: client clocks drift (a PC 1 min slow had every calendar drag rejected). A live edit (only the `X-Client-Timestamp` send-time header) is never treated as stale; only an edit carrying its own edit time (`body.clientTimestamp`, offline replay) is checked, after shifting it by the sender's offset `serverNow - X-Client-Timestamp`. Covered by `__tests__/conflictResolution.test.js`
 - Socket.IO patient rooms are tenant-scoped (`patient:<tenantId>:<patientId>`; `emitToPatient(tenantId, patientId, …)`). The legacy `/api/v1/updates/*` local-file channel was removed 2026-08-25 — updates ship via GitHub Releases (`SDIDSA/packages`) consumed by the bootstrapper
+- A saved-login device token is refused as a refresh token; it is only good at `/auth/device-login`
 
 ## Work Guidance
 

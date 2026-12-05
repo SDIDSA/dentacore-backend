@@ -5,6 +5,9 @@ Jest test suite for backend API endpoints, RBAC, multi-tenancy, and business log
 
 ## Ownership
 - `api.test.js` — General API endpoint tests (CRUD for core entities)
+- `actBilling.test.js` — Price list, visit completion, checkout, package plans, stock warnings
+- `billingSafety.test.js` — Overpayment, cancellation, immutable ledger, credit notes, register guards
+- `deskAndData.test.js` — Cash desk, drug catalog, prescriptions, letterhead, saved logins, export, accent search
 - `auditLogs.test.js` — Audit log retrieval tests
 - `crossTenantIsolation.test.js` — Cross-tenant isolation regression tests (second tenant created via Kysely; dashboard isolation, cross-tenant reference rejection, 404 on foreign entity GETs)
 - `dashboard.test.js` — Dashboard aggregation endpoint tests
@@ -28,7 +31,7 @@ Jest test suite for backend API endpoints, RBAC, multi-tenancy, and business log
 ## Work Guidance
 
 ## Verification
-- `npm test` from project root runs the full Jest suite (235 passing across 18 files)
+- `npm test` from project root runs the full Jest suite (325 passing across 28 files)
 - `crossTenantIsolation.test.js` also covers invoice line-item `treatment_record_id` and treatments.js reference tenancy (regression tests for the guards added pre-delivery)
 
 ## Child DOX Index

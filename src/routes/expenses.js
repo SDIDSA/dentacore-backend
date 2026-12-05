@@ -5,6 +5,7 @@ const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -30,15 +31,14 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('expenses')
       .select('expenses.id')
       .where('expenses.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('expenses.description', 'ilike', `%${sanitized}%`),
-          eb('expenses.expense_number', 'ilike', `%${sanitized}%`),
+          foldedMatch('expenses.description', query),
+          foldedMatch('expenses.expense_number', query),
         ])
       )
       .limit(20)

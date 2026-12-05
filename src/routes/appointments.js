@@ -1,11 +1,15 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorize } = require('../middleware/auth');
+const { consumeActMaterials } = require('../utils/stock');
+const { BillingError, sendBillingError, lockRequest, money } = require('../utils/billing');
+const { VALID_TOOTH_NUMBERS } = require('./treatments');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { emitToTenant } = require('../socket');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -46,7 +50,6 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('appointments')
       .select('appointments.id')
@@ -55,8 +58,8 @@ router.get('/search', async (req, res, next) => {
       .where('appointments.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('patients.full_name', 'ilike', `%${sanitized}%`),
-          eb('users.full_name', 'ilike', `%${sanitized}%`),
+          foldedMatch('patients.full_name', query),
+          foldedMatch('users.full_name', query),
         ])
       )
       .limit(20)
@@ -588,5 +591,138 @@ router.delete('/:id',
   }
 );
 
-module.exports = router;
+// POST /:id/complete - record the acts performed during a visit.
+// One treatment per act and tooth, linked to the appointment, priced from the list,
+// stock deducted. Safe to repeat with the same client_request_id.
+router.post('/:id/complete',
+  authorize('auth.role.admin', 'auth.role.dentist'),
+  param('id').isUUID(),
+  body('client_request_id').isUUID(),
+  body('treatments').isArray({ min: 1, max: 50 }),
+  body('treatments.*.clinical_act_id').isUUID(),
+  body('treatments.*.tooth_numbers').optional().isArray({ max: 52 }),
+  body('treatments.*.tooth_numbers.*').isIn(VALID_TOOTH_NUMBERS),
+  body('treatments.*.price_dzd').optional({ values: 'null' }).isFloat({ min: 0, max: 100000000 }),
+  body('treatments.*.diagnosis').optional({ values: 'null' }).isString(),
+  body('treatments.*.notes').optional({ values: 'null' }).isString(),
+  body('treatments.*.plan_id').optional({ values: 'null' }).isUUID(),
+  async (req, res, next) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ error: 'validation.error', details: errors.array() });
+    }
+    try {
+      const requestId = req.body.client_request_id;
+      const outcome = await db.transaction().execute(async (trx) => {
+        await lockRequest(trx, req.tenantId, requestId);
+        const appointment = await trx
+          .selectFrom('appointments')
+          .selectAll()
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!appointment) throw new BillingError('appointment.error.not_found', 404);
 
+        const previous = await trx
+          .selectFrom('treatment_records')
+          .selectAll()
+          .where('tenant_id', '=', req.tenantId)
+          .where('client_request_id', '=', requestId)
+          .execute();
+        if (previous.length) {
+          return { replayed: true, appointment, treatments: previous, stock_warnings: [] };
+        }
+        if (['appt.status.cancelled', 'appt.status.no_show'].includes(appointment.status_key)) {
+          throw new BillingError('appointment.error.not_completable');
+        }
+
+        const treatments = [];
+        const warnings = [];
+        for (const entry of req.body.treatments) {
+          const act = await trx
+            .selectFrom('clinical_acts')
+            .selectAll()
+            .where('id', '=', entry.clinical_act_id)
+            .where((eb) => eb.or([eb('tenant_id', '=', req.tenantId), eb('tenant_id', 'is', null)]))
+            .executeTakeFirst();
+          if (!act) throw new BillingError('validation.error', 400, 'clinical_act_id is invalid');
+          if (entry.plan_id) {
+            const plan = await trx
+              .selectFrom('treatment_plans')
+              .select('id')
+              .where('id', '=', entry.plan_id)
+              .where('tenant_id', '=', req.tenantId)
+              .where('patient_id', '=', appointment.patient_id)
+              .executeTakeFirst();
+            if (!plan) throw new BillingError('validation.error', 400, 'plan_id is invalid');
+          }
+          const price = entry.price_dzd === undefined || entry.price_dzd === null
+            ? money(act.standard_cost_dzd) : money(entry.price_dzd);
+          const teeth = entry.tooth_numbers?.length ? [...new Set(entry.tooth_numbers)] : [null];
+          for (const tooth of teeth) {
+            const row = await trx
+              .insertInto('treatment_records')
+              .values({
+                tenant_id: req.tenantId,
+                patient_id: appointment.patient_id,
+                dentist_id: appointment.dentist_id,
+                appointment_id: appointment.id,
+                clinical_act_id: act.id,
+                category_id: act.category_id,
+                plan_id: entry.plan_id || null,
+                treatment_date: appointment.appointment_date,
+                tooth_number: tooth,
+                diagnosis: entry.diagnosis?.trim() || act.name,
+                treatment_performed: act.name,
+                notes: entry.notes || null,
+                estimated_cost_dzd: price,
+                client_request_id: requestId,
+              })
+              .returningAll()
+              .executeTakeFirst();
+            treatments.push(row);
+            warnings.push(...await consumeActMaterials(trx, {
+              tenantId: req.tenantId, actId: act.id, treatmentId: row.id, userId: req.user.id,
+            }));
+          }
+        }
+
+        const updated = await trx
+          .updateTable('appointments')
+          .set({ status_key: 'appt.status.completed', updated_at: new Date() })
+          .where('id', '=', appointment.id)
+          .returningAll()
+          .executeTakeFirst();
+        return { replayed: false, appointment: updated, previousStatus: appointment.status_key, treatments, stock_warnings: warnings };
+      });
+
+      if (!outcome.replayed) {
+        if (req.audit) {
+          for (const treatment of outcome.treatments) {
+            await req.audit.log({
+              action: 'CREATE', entityType: 'treatment_records', entityId: treatment.id,
+              tenantId: req.tenantId, newValues: treatment,
+            }, db);
+          }
+          await req.audit.log({
+            action: 'UPDATE', entityType: 'appointments', entityId: outcome.appointment.id,
+            tenantId: req.tenantId,
+            oldValues: { status_key: outcome.previousStatus },
+            newValues: { status_key: outcome.appointment.status_key },
+          }, db);
+        }
+        emitToTenant(req.tenantId, 'appointment:updated', { id: outcome.appointment.id });
+      }
+      res.status(outcome.replayed ? 200 : 201).json({
+        appointment: outcome.appointment,
+        treatments: outcome.treatments,
+        stock_warnings: outcome.stock_warnings,
+      });
+    } catch (error) {
+      if (!sendBillingError(res, error)) next(error);
+    }
+  }
+);
+
+module.exports = router;

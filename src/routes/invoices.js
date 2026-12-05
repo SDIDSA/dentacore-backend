@@ -6,6 +6,8 @@ const { sql } = require('kysely');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 
+const { assertBillable, sendBillingError } = require('../utils/billing');
+const { foldedMatch } = require('../utils/search');
 const router = express.Router();
 
 router.use(authenticate);
@@ -31,7 +33,6 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('invoices')
       .select('invoices.id')
@@ -39,8 +40,8 @@ router.get('/search', async (req, res, next) => {
       .where('invoices.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('invoices.invoice_number', 'ilike', `%${sanitized}%`),
-          eb('patients.full_name', 'ilike', `%${sanitized}%`),
+          foldedMatch('invoices.invoice_number', query),
+          foldedMatch('patients.full_name', query),
         ])
       )
       .limit(20)
@@ -135,7 +136,10 @@ router.get('/batch', async (req, res, next) => {
         'patients.patient_code',
         'patients.phone as patient_phone',
         'patients.email as patient_email',
-        sql`invoices.total_dzd - invoices.paid_amount_dzd`.as('balance_dzd')
+        'invoices.reduced_amount_dzd',
+        'invoices.plan_id',
+        sql`CASE WHEN invoices.payment_status_key = 'invoice.status.cancelled' THEN 0
+          ELSE invoices.total_dzd - invoices.reduced_amount_dzd - invoices.paid_amount_dzd END`.as('balance_dzd')
       ])
       .where('invoices.id', 'in', idArray)
       .where('invoices.tenant_id', '=', req.tenantId)
@@ -178,7 +182,10 @@ router.get('/:id',
           'patients.patient_code',
           'patients.phone as patient_phone',
           'patients.email as patient_email',
-          sql`invoices.total_dzd - invoices.paid_amount_dzd`.as('balance_dzd')
+          'invoices.reduced_amount_dzd',
+        'invoices.plan_id',
+        sql`CASE WHEN invoices.payment_status_key = 'invoice.status.cancelled' THEN 0
+          ELSE invoices.total_dzd - invoices.reduced_amount_dzd - invoices.paid_amount_dzd END`.as('balance_dzd')
         ])
         .where('invoices.id', '=', req.params.id)
         .where('invoices.tenant_id', '=', req.tenantId)
@@ -279,6 +286,10 @@ router.post('/',
           return res.status(400).json({ error: 'validation.error', details: 'line_items.treatment_record_id is invalid' });
         }
       }
+      const linked = line_items.map((item) => item.treatment_record_id).filter(Boolean);
+      if (new Set(linked).size !== linked.length) {
+        return res.status(409).json({ error: 'billing.error.already_billed' });
+      }
 
       // Calculate subtotal
       const subtotal_dzd = line_items.reduce((sum, item) => {
@@ -290,6 +301,9 @@ router.post('/',
 
       // Create invoice + line items atomically
       const invoice = await db.transaction().execute(async (trx) => {
+        for (const id of [...linked].sort()) {
+          await assertBillable(trx, req.tenantId, patient_id, id);
+        }
         const created = await trx
           .insertInto('invoices')
           .values({
@@ -323,6 +337,9 @@ router.post('/',
           .values(lineItemsWithInvoiceId)
           .execute();
 
+        // settles zero-total invoices, which never receive a payment
+        await sql`SELECT recompute_invoice_balance(${created.id})`.execute(trx);
+
         return { invoice: created, lineItems: lineItemsWithInvoiceId };
       });
 
@@ -339,7 +356,7 @@ router.post('/',
 
       res.status(201).json(invoice.invoice);
     } catch (error) {
-      next(error);
+      if (!sendBillingError(res, error)) next(error);
     }
   }
 );
@@ -371,16 +388,45 @@ router.patch('/:id/status',
 
       if (res.conflictCheck(currentInvoice)) return;
 
-      const invoice = await db
-        .updateTable('invoices')
-        .set({
-          payment_status_key,
-          updated_at: new Date()
-        })
-        .where('id', '=', req.params.id)
-        .where('tenant_id', '=', req.tenantId)
-        .returningAll()
-        .executeTakeFirst();
+      // paid / partial / unpaid are computed from the ledger; only these can be set by hand
+      if (!['invoice.status.cancelled', 'invoice.status.overdue'].includes(payment_status_key)) {
+        return res.status(400).json({ error: 'invoice.error.status_computed' });
+      }
+      if (currentInvoice.payment_status_key === 'invoice.status.cancelled') {
+        return res.status(400).json({ error: 'invoice.error.cancelled' });
+      }
+
+      const outcome = await db.transaction().execute(async (trx) => {
+        const locked = await trx
+          .selectFrom('invoices')
+          .select(['paid_amount_dzd'])
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (payment_status_key === 'invoice.status.cancelled') {
+          if (Number(locked.paid_amount_dzd) > 0) return { error: 'invoice.error.has_money' };
+          // cancelling releases the billed treatments
+          await trx
+            .updateTable('invoice_items')
+            .set({ is_voided: true })
+            .where('invoice_id', '=', req.params.id)
+            .where('tenant_id', '=', req.tenantId)
+            .execute();
+        }
+        const updated = await trx
+          .updateTable('invoices')
+          .set({ payment_status_key, updated_at: new Date() })
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .returningAll()
+          .executeTakeFirst();
+        return { updated };
+      });
+      if (outcome.error) {
+        return res.status(400).json({ error: outcome.error });
+      }
+      const invoice = outcome.updated;
 
       // Log the status update
       if (req.audit) {
@@ -445,7 +491,14 @@ const updateInvoice = [
       }
       if (issue_date !== undefined) updateData.issue_date = issue_date;
       if (due_date !== undefined) updateData.due_date = due_date;
-      if (discount_dzd !== undefined) {
+      if (discount_dzd !== undefined && Number(discount_dzd) !== Number(currentInvoice.discount_dzd)) {
+        if (currentInvoice.payment_status_key === 'invoice.status.cancelled') {
+          return res.status(400).json({ error: 'invoice.error.cancelled' });
+        }
+        const held = Number(currentInvoice.paid_amount_dzd) + Number(currentInvoice.reduced_amount_dzd);
+        if (Number(currentInvoice.subtotal_dzd) - Number(discount_dzd) < held) {
+          return res.status(400).json({ error: 'invoice.error.discount_too_large' });
+        }
         updateData.discount_dzd = Number(discount_dzd);
         updateData.total_dzd = Number(currentInvoice.subtotal_dzd) - Number(discount_dzd);
       }
@@ -453,13 +506,22 @@ const updateInvoice = [
       if (notes !== undefined) updateData.notes = notes;
       updateData.updated_at = new Date();
 
-      const invoice = await db
+      let invoice = await db
         .updateTable('invoices')
         .set(updateData)
         .where('id', '=', req.params.id)
         .where('tenant_id', '=', req.tenantId)
         .returningAll()
         .executeTakeFirst();
+
+      if (updateData.total_dzd !== undefined) {
+        await sql`SELECT recompute_invoice_balance(${invoice.id})`.execute(db);
+        invoice = await db
+          .selectFrom('invoices')
+          .selectAll()
+          .where('id', '=', invoice.id)
+          .executeTakeFirst();
+      }
 
       if (req.audit) {
         await req.audit.log({

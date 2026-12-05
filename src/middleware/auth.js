@@ -59,6 +59,10 @@ const authenticate = async (req, res, next) => {
     if (error.name === 'TokenExpiredError' && refreshToken) {
       try {
         const decodedRefresh = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
+        // a saved-login token is only good at /auth/device-login
+        if (decodedRefresh.typ === 'device') {
+          return res.status(401).json({ error: 'auth.error.invalid_refresh_token' });
+        }
         if (await isTokenBlacklisted(decodedRefresh.jti)) {
           return res.status(401).json({ error: 'auth.error.token_revoked' });
         }

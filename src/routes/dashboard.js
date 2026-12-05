@@ -165,7 +165,7 @@ router.get('/payments/raw', async (req, res, next) => {
     const { start_date, end_date, payment_method, patient_id } = req.query;
 
     let query = db
-      .selectFrom('payments')
+      .selectFrom('v_cash_movements as payments')
       .leftJoin('invoices', 'payments.invoice_id', 'invoices.id')
       .leftJoin('patients', 'invoices.patient_id', 'patients.id')
       .innerJoin('payment_methods', 'payments.payment_method_id', 'payment_methods.id')

@@ -1,10 +1,13 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorize } = require('../middleware/auth');
+const { consumeActMaterials, reverseTreatmentStock } = require('../utils/stock');
+const { isBilled } = require('../utils/billing');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -69,7 +72,6 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('treatment_records')
       .select('treatment_records.id')
@@ -78,11 +80,11 @@ router.get('/search', async (req, res, next) => {
       .where('treatment_records.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('treatment_records.diagnosis', 'ilike', `%${sanitized}%`),
-          eb('treatment_records.treatment_performed', 'ilike', `%${sanitized}%`),
-          eb('patients.full_name', 'ilike', `%${sanitized}%`),
-          eb('clinical_acts.name', 'ilike', `%${sanitized}%`),
-          eb('clinical_acts.act_code', 'ilike', `%${sanitized}%`),
+          foldedMatch('treatment_records.diagnosis', query),
+          foldedMatch('treatment_records.treatment_performed', query),
+          foldedMatch('patients.full_name', query),
+          foldedMatch('clinical_acts.name', query),
+          foldedMatch('clinical_acts.act_code', query),
         ])
       )
       .limit(20)
@@ -362,30 +364,12 @@ router.post('/',
           .returningAll()
           .executeTakeFirst();
 
-        if (clinical_act_id) {
-          const materials = await trx
-            .selectFrom('clinical_act_materials')
-            .select(['inventory_item_id', 'quantity_consumed'])
-            .where('clinical_act_id', '=', clinical_act_id)
-            .execute();
-
-          for (const mat of materials) {
-            const qtyConsumed = Number(mat.quantity_consumed);
-            await trx
-              .insertInto('stock_movements')
-              .values({
-                tenant_id: req.tenantId,
-                inventory_item_id: mat.inventory_item_id,
-                movement_type: 'OUT',
-                quantity: -qtyConsumed,
-                reference_type: 'treatment_record',
-                reference_id: createdTreatment.id,
-                notes: `Treatment record ${createdTreatment.id}`,
-                created_by: req.user ? req.user.id : null
-              })
-              .execute();
-          }
-        }
+        createdTreatment.stock_warnings = await consumeActMaterials(trx, {
+          tenantId: req.tenantId,
+          actId: clinical_act_id,
+          treatmentId: createdTreatment.id,
+          userId: req.user?.id,
+        });
 
         return createdTreatment;
       });
@@ -402,6 +386,37 @@ router.post('/',
       }
 
       res.status(201).json(treatment);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+// Mark work as settled outside the system (or undo it), so it leaves the unbilled list
+router.post('/:id/exclude-billing',
+  authorize('auth.role.admin', 'auth.role.receptionist'),
+  param('id').isUUID(),
+  body('excluded').isBoolean(),
+  async (req, res, next) => {
+    if (!validationResult(req).isEmpty()) {
+      return res.status(400).json({ error: 'validation.error' });
+    }
+    try {
+      const row = await db
+        .updateTable('treatment_records')
+        .set({ billing_excluded: req.body.excluded === true || req.body.excluded === 'true', updated_at: new Date() })
+        .where('id', '=', req.params.id)
+        .where('tenant_id', '=', req.tenantId)
+        .returningAll()
+        .executeTakeFirst();
+      if (!row) return res.status(404).json({ error: 'treatment.error.not_found' });
+      if (req.audit) {
+        await req.audit.log({
+          action: 'UPDATE', entityType: 'treatment_records', entityId: row.id, tenantId: req.tenantId,
+          newValues: { billing_excluded: row.billing_excluded },
+        }, db);
+      }
+      res.json(row);
     } catch (error) {
       next(error);
     }
@@ -476,13 +491,34 @@ router.patch('/:id',
       if (estimated_cost_dzd !== undefined) updateData.estimated_cost_dzd = estimated_cost_dzd;
       updateData.updated_at = new Date();
 
-      const treatment = await db
-        .updateTable('treatment_records')
-        .set(updateData)
-        .where('id', '=', req.params.id)
-        .where('tenant_id', '=', req.tenantId)
-        .returningAll()
-        .executeTakeFirst();
+      const actChanged = clinical_act_id !== undefined && clinical_act_id !== currentTreatment.clinical_act_id;
+      const outcome = await db.transaction().execute(async (trx) => {
+        await trx.selectFrom('treatment_records').select('id')
+          .where('id', '=', req.params.id).forUpdate().executeTakeFirst();
+        const priceChanged = estimated_cost_dzd !== undefined &&
+          Number(estimated_cost_dzd) !== Number(currentTreatment.estimated_cost_dzd);
+        const patientChanged = patient_id !== undefined && patient_id !== currentTreatment.patient_id;
+        if ((priceChanged || patientChanged || actChanged) && await isBilled(trx, req.tenantId, req.params.id)) {
+          return { billed: true };
+        }
+        const row = await trx
+          .updateTable('treatment_records')
+          .set(updateData)
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .returningAll()
+          .executeTakeFirst();
+        if (actChanged) {
+          const ref = { tenantId: req.tenantId, treatmentId: row.id, userId: req.user?.id };
+          await reverseTreatmentStock(trx, ref);
+          row.stock_warnings = await consumeActMaterials(trx, { ...ref, actId: clinical_act_id });
+        }
+        return { row };
+      });
+      if (outcome.billed) {
+        return res.status(400).json({ error: 'treatment.error.billed' });
+      }
+      const treatment = outcome.row;
 
       // Log the treatment update
       if (req.audit) {
@@ -524,11 +560,23 @@ router.delete('/:id',
         return res.status(404).json({ error: 'treatment.error.not_found' });
       }
 
-      await db
-        .deleteFrom('treatment_records')
-        .where('id', '=', req.params.id)
-        .where('tenant_id', '=', req.tenantId)
-        .execute();
+      const deleted = await db.transaction().execute(async (trx) => {
+        await trx.selectFrom('treatment_records').select('id')
+          .where('id', '=', req.params.id).forUpdate().executeTakeFirst();
+        if (await isBilled(trx, req.tenantId, req.params.id)) return false;
+        await reverseTreatmentStock(trx, {
+          tenantId: req.tenantId, treatmentId: req.params.id, userId: req.user?.id,
+        });
+        await trx
+          .deleteFrom('treatment_records')
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .execute();
+        return true;
+      });
+      if (!deleted) {
+        return res.status(400).json({ error: 'treatment.error.billed' });
+      }
 
       treatment.status_key = 'treatment.status.deleted';
 
@@ -551,3 +599,4 @@ router.delete('/:id',
 );
 
 module.exports = router;
+module.exports.VALID_TOOTH_NUMBERS = VALID_TOOTH_NUMBERS;

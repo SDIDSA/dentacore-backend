@@ -1,6 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorize } = require('../middleware/auth');
+const { sessionCash } = require('../utils/cashSession');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -28,7 +29,7 @@ router.get('/active', async (req, res, next) => {
       return res.status(404).json({ error: 'cash_session.none_active', message: 'No active cash register session' });
     }
 
-    res.json(session);
+    res.json({ ...session, ...(await sessionCash(db, req.tenantId, session)) });
   } catch (error) {
     next(error);
   }
@@ -146,6 +147,7 @@ router.get('/:id',
 
 // POST / - Open cash register session
 router.post('/',
+  authorize('auth.role.admin', 'auth.role.receptionist'),
   body('opening_float_dzd').optional().isFloat({ min: 0 }),
   body('notes').optional().isString(),
   async (req, res, next) => {
@@ -203,6 +205,7 @@ router.post('/',
 
 // POST /:id/close - Close cash register session
 router.post('/:id/close',
+  authorize('auth.role.admin', 'auth.role.receptionist'),
   param('id').isUUID(),
   body('counted_cash_dzd').isFloat({ min: 0 }),
   body('notes').optional().isString(),
@@ -230,58 +233,7 @@ router.post('/:id/close',
         return res.status(400).json({ error: 'cash_session.already_closed', message: 'Session is already closed' });
       }
 
-      // Lookup cash payment method ID
-      const cashMethod = await db
-        .selectFrom('payment_methods')
-        .select('id')
-        .where('method_key', '=', 'pay.method.cash')
-        .executeTakeFirst();
-      const cashMethodId = cashMethod?.id;
-
-      // Calculate cash payments within this session
-      const paymentsResult = await db
-        .selectFrom('payments')
-        .select(sql`COALESCE(SUM(amount_dzd), 0)`.as('total'))
-        .where('tenant_id', '=', req.tenantId)
-        .where((eb) => {
-          const conds = [eb('cash_session_id', '=', session.id)];
-          if (cashMethodId) {
-            conds.push(
-              eb.and([
-                eb('payment_method_id', '=', cashMethodId),
-                eb('payment_date', '>=', session.opened_at)
-              ])
-            );
-          }
-          return eb.or(conds);
-        })
-        .executeTakeFirst();
-
-      const cashPaymentsTotal = Number(paymentsResult?.total ?? 0);
-
-      // Calculate cash expenses within this session
-      const expensesResult = await db
-        .selectFrom('expenses')
-        .select(sql`COALESCE(SUM(amount_dzd), 0)`.as('total'))
-        .where('tenant_id', '=', req.tenantId)
-        .where((eb) => {
-          const conds = [eb('cash_session_id', '=', session.id)];
-          if (cashMethodId) {
-            conds.push(
-              eb.and([
-                eb('payment_method_id', '=', cashMethodId),
-                eb('expense_date', '>=', session.opened_at)
-              ])
-            );
-          }
-          return eb.or(conds);
-        })
-        .executeTakeFirst();
-
-      const cashExpensesTotal = Number(expensesResult?.total ?? 0);
-
-      const openingFloat = Number(session.opening_float_dzd ?? 0);
-      const expected_cash_dzd = openingFloat + cashPaymentsTotal - cashExpensesTotal;
+      const { expected_cash_dzd } = await sessionCash(db, req.tenantId, session);
       const counted = Number(counted_cash_dzd);
       const discrepancy_dzd = counted - expected_cash_dzd;
 

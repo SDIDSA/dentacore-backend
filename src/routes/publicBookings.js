@@ -24,6 +24,10 @@ const { tenantBySlug } = require('../middleware/tenantBySlug');
 const { strictMutationLimiter } = require('../middleware/rateLimiter');
 const { getDayAvailability, algiersNow } = require('../utils/availability');
 
+const { fold } = require('../utils/text');
+
+const MAX_BOOKINGS_PER_PHONE = 4;
+
 const router = express.Router({ mergeParams: true });
 
 const PHONE_RE = /^\+213[0-9]{9}$/; // same as chk_patient_phone on patients
@@ -160,30 +164,32 @@ router.post(
         return res.status(409).json({ error: 'public.booking.slot_unavailable' });
       }
 
-      // 3. duplicate-phone guard: max 1 upcoming booking per phone number
+      // 3. duplicate guard: one upcoming booking per person (phone + name). A family may
+      // share a number, so the phone alone only caps the total.
       const upcoming = await db
         .selectFrom('appointments as a')
         .innerJoin('patients as p', 'a.patient_id', 'p.id')
-        .select('a.id')
+        .select('p.full_name')
         .where('p.tenant_id', '=', req.tenantId)
         .where('p.phone', '=', phone)
         .where('a.status_key', 'not in', ['appt.status.cancelled', 'appt.status.no_show'])
         .where('a.appointment_date', '>=', new Date())
-        .limit(1)
+        .limit(MAX_BOOKINGS_PER_PHONE)
         .execute();
-      
+
       const pendingWeb = await db
         .selectFrom('web_bookings')
-        .select('id')
+        .select('full_name')
         .where('tenant_id', '=', req.tenantId)
         .where('phone', '=', phone)
         .where('status_key', '=', 'web_booking.status.pending')
         .where('appointment_date', '>=', new Date())
-        .limit(1)
+        .limit(MAX_BOOKINGS_PER_PHONE)
         .execute()
         .catch(() => []);
 
-      if (upcoming.length || pendingWeb.length) {
+      const held = [...upcoming, ...pendingWeb];
+      if (held.length >= MAX_BOOKINGS_PER_PHONE || held.some((h) => fold(h.full_name) === fold(full_name))) {
         return res.status(409).json({ error: 'public.booking.limit_reached' });
       }
 

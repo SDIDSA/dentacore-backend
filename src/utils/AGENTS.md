@@ -5,6 +5,13 @@ Shared utility modules used across routes and services.
 
 ## Ownership
 - `csv.js` — CSV generation and parsing utilities (used for patient import/export)
+- `billing.js` — Shared billing core: unbilled-work definition, billable-treatment locking, invoice/payment creation, patient billing summary, request-id locking
+- `cashSession.js` — Open register lookup and drawer math (float + cash in − cash expenses − cash refunds)
+- `stock.js` — Bill-of-materials consumption and reversal
+- `tokens.js` — Session and single-use device tokens (both die on password change)
+- `search.js` / `text.js` — Accent-insensitive matching (SQL `fold_text` / JS `fold`)
+- `csvParse.js` — Import parsing (delimiter sniffed from the header, French and English column names)
+- `clinicExport.js` / `zip.js` — Whole-clinic CSV export as a zip; credentials never selected, formulas neutralized
 - `clinicHours.js` — Clinic opening hours SSOT: `tenants.settings.working_hours` (`{slot_minutes, days:[{day_of_week 0=Sun..6=Sat, enabled, start, end}]}`; default every day but Friday 08:00–17:00, matching the desktop client). Per-dentist `working_hours` rows are **derived**: `applyClinicHours` rewrites all of a tenant's rows for every active dentist; `syncDentistHours` adds/removes one user's rows on role/status change. GET falls back to the existing rows (seeded tenants), then the default
 - `availability.js` — Public-booking slot engine: intersects `working_hours` windows with booked active appointments (Africa/Algiers wall clock, fixed UTC+01 — no DST) and returns per-dentist free `HH:MM` slots; also exposes `algiersNow()`/`dayOfWeek()` helpers
 - `logger.js` — Structured logging wrapper with levels

@@ -8,6 +8,7 @@ const db = require('../config/database');
 const { sql } = require('kysely');
 const { authenticate } = require('../middleware/auth');
 const logger = require('../config/logger');
+const { sessionTokens, deviceToken, passwordVersion } = require('../utils/tokens');
 const { primaryRoleKey } = require('../utils/roleUtil');
 const { EMAIL_NORMALIZE } = require('../utils/email');
 
@@ -25,6 +26,81 @@ const loginLimiter = rateLimit({
 const error = (res, code, err) => {
   return res.status(code).json({ error: err })
 }
+
+function sessionBody(user, tokens) {
+  return {
+    ...tokens,
+    id: user.id,
+    fullName: user.full_name,
+    roleKey: primaryRoleKey(user.role_keys),
+    roleKeys: user.role_keys,
+    tenantId: user.tenant_id,
+  };
+}
+
+/** Verifies a device token and returns its claims, or null when unusable. */
+function readDeviceToken(token) {
+  try {
+    const claims = jwt.verify(token, process.env.JWT_REFRESH_SECRET);
+    return claims.typ === 'device' ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Marks a token used; false when it already was. */
+async function consume(claims) {
+  return db.transaction().execute(async (trx) => {
+    await sql`SELECT pg_advisory_xact_lock(hashtext(${claims.jti}))`.execute(trx);
+    const used = await trx.selectFrom('token_blacklist').select('id')
+      .where('jti', '=', claims.jti).executeTakeFirst();
+    if (used) return false;
+    await trx.insertInto('token_blacklist').values({
+      jti: claims.jti, token_type: 'refresh', user_id: claims.id, tenant_id: claims.tenant_id,
+      expires_at: new Date(claims.exp * 1000),
+    }).execute();
+    return true;
+  });
+}
+
+// Saved login: exchange the single-use device token for a session and the next device token.
+router.post('/device-login', loginLimiter,
+  body('device_token').isString().notEmpty(),
+  async (req, res, next) => {
+    if (!validationResult(req).isEmpty()) {
+      return res.status(400).json({ error: 'validation.error' });
+    }
+    try {
+      const claims = readDeviceToken(req.body.device_token);
+      if (!claims) return error(res, 401, 'auth.error.saved_login_expired');
+      const result = await sql`SELECT * FROM get_user_by_email(${claims.email})`.execute(db);
+      const user = result.rows[0];
+      if (!user || user.id !== claims.id || claims.pv !== passwordVersion(user.password_hash)) {
+        return error(res, 401, 'auth.error.saved_login_expired');
+      }
+      if (user.status_key !== 'user.status.active') return error(res, 403, 'auth.error.account_inactive');
+      if (!(await consume(claims))) return error(res, 401, 'auth.error.saved_login_expired');
+      await db.updateTable('users').set({ last_login_at: new Date() }).where('id', '=', user.id).execute();
+      res.json({ ...sessionBody(user, sessionTokens(user)), deviceToken: deviceToken(user) });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Forgetting a saved login revokes its token.
+router.post('/device-revoke', loginLimiter,
+  body('device_token').isString().notEmpty(),
+  async (req, res, next) => {
+    try {
+      const claims = readDeviceToken(req.body.device_token);
+      if (claims) await consume(claims);
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.post('/login', loginLimiter,
   body('email').isEmail().normalizeEmail(EMAIL_NORMALIZE),
@@ -56,35 +132,7 @@ router.post('/login', loginLimiter,
         return error(res, 401, 'auth.error.invalid_credentials');
       }
 
-      const generateTokens = (user) => {
-        const accessToken = jwt.sign(
-          {
-            jti: crypto.randomUUID(),
-            id: user.id,
-            email: user.email,
-            role_key: primaryRoleKey(user.role_keys),
-            role_keys: user.role_keys,
-            tenant_id: user.tenant_id
-          },
-          process.env.JWT_SECRET,
-          { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
-        );
-
-        const refreshToken = jwt.sign(
-          {
-            jti: crypto.randomUUID(),
-            id: user.id,
-            email: user.email,
-            tenant_id: user.tenant_id
-          },
-          process.env.JWT_REFRESH_SECRET,
-          { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
-        );
-
-        return { accessToken, refreshToken };
-      };
-
-      const { accessToken, refreshToken } = generateTokens(user);
+      const { accessToken, refreshToken } = sessionTokens(user);
 
       // Blacklist old refresh token on login for rotation security
       const oldRefreshToken = req.headers['x-refresh-token'];
@@ -129,13 +177,8 @@ router.post('/login', loginLimiter,
       }
 
       return res.json({
-        accessToken,
-        refreshToken,
-        id: user.id,
-        fullName: user.full_name,
-        roleKey: primaryRoleKey(user.role_keys),
-        roleKeys: user.role_keys,
-        tenantId: user.tenant_id
+        ...sessionBody(user, { accessToken, refreshToken }),
+        ...(req.body.remember === true ? { deviceToken: deviceToken(user) } : {}),
       });
 
     } catch (err) {
@@ -235,6 +278,41 @@ router.patch('/password', authenticate, passwordLimiter,
           action: 'UPDATE', entityType: 'users', entityId: user.id, tenantId: req.tenantId,
           oldValues: { password_changed: false }, newValues: { password_changed: true },
         }, db);
+      }
+      res.status(204).end();
+    } catch (e) {
+      next(e);
+    }
+  }
+);
+
+const verifyLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 10,
+  keyGenerator: (req) => req.user.id,
+  skipSuccessfulRequests: true,
+  message: { error: 'auth.error.too_many_attempts' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test',
+});
+
+// Re-authentication before sensitive screens and after the idle lock. Never answers 401,
+// which clients read as "session over".
+router.post('/verify-password', authenticate, verifyLimiter,
+  body('password').isString().notEmpty(),
+  async (req, res, next) => {
+    if (!validationResult(req).isEmpty()) {
+      return res.status(400).json({ error: 'validation.error' });
+    }
+    try {
+      const user = await db.selectFrom('users').select(['password_hash', 'status_key'])
+        .where('id', '=', req.user.id).where('tenant_id', '=', req.tenantId).executeTakeFirst();
+      if (!user || user.status_key !== 'user.status.active') {
+        return error(res, 403, 'auth.error.account_inactive');
+      }
+      if (!(await bcrypt.compare(req.body.password, user.password_hash))) {
+        return error(res, 400, 'auth.error.wrong_password');
       }
       res.status(204).end();
     } catch (e) {

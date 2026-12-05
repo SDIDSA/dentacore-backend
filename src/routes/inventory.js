@@ -6,6 +6,7 @@ const { sql } = require('kysely');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { checkLowStockAndNotify } = require('../services/notificationService');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -31,9 +32,9 @@ router.get('/items', async (req, res, next) => {
     if (search) {
       query = query.where((eb) =>
         eb.or([
-          eb('inventory_items.name', 'ilike', `%${search}%`),
-          eb('inventory_items.item_code', 'ilike', `%${search}%`),
-          eb('inventory_items.description', 'ilike', `%${search}%`)
+          foldedMatch('inventory_items.name', search),
+          foldedMatch('inventory_items.item_code', search),
+          foldedMatch('inventory_items.description', search)
         ])
       );
     }
@@ -129,15 +130,14 @@ router.get('/items/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('inventory_items')
       .select('inventory_items.id')
       .where('inventory_items.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('inventory_items.name', 'ilike', `%${sanitized}%`),
-          eb('inventory_items.item_code', 'ilike', `%${sanitized}%`),
+          foldedMatch('inventory_items.name', query),
+          foldedMatch('inventory_items.item_code', query),
         ])
       )
       .limit(20)
@@ -886,9 +886,9 @@ router.get('/suppliers', async (req, res, next) => {
     if (search) {
       query = query.where((eb) =>
         eb.or([
-          eb('suppliers.name', 'ilike', `%${search}%`),
-          eb('suppliers.supplier_code', 'ilike', `%${search}%`),
-          eb('suppliers.contact_person', 'ilike', `%${search}%`)
+          foldedMatch('suppliers.name', search),
+          foldedMatch('suppliers.supplier_code', search),
+          foldedMatch('suppliers.contact_person', search)
         ])
       );
     }
