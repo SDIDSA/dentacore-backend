@@ -214,8 +214,7 @@ CREATE TABLE IF NOT EXISTS patients (
         'patient.status.archived',
         'patient.status.blocked'
     )),
-    CONSTRAINT uq_patients_tenant_code UNIQUE (tenant_id, patient_code),
-    CONSTRAINT uq_patients_tenant_phone UNIQUE (tenant_id, phone)
+    CONSTRAINT uq_patients_tenant_code UNIQUE (tenant_id, patient_code)
 );
 
 COMMENT ON TABLE patients IS 'Tenant-scoped patient records';
@@ -1578,49 +1577,44 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 -- P1.1: Trigger to sync invoices.paid_amount_dzd when payments change
 -- ============================================================================
 
+CREATE OR REPLACE FUNCTION recompute_invoice_balance(p_invoice_id UUID)
+RETURNS VOID AS $$
+DECLARE
+    v_paid    DECIMAL(12, 2);
+    v_refund  DECIMAL(12, 2);
+    v_reduced DECIMAL(12, 2);
+    v_net     DECIMAL(12, 2);
+BEGIN
+    SELECT COALESCE(SUM(amount_dzd), 0) INTO v_paid FROM payments WHERE invoice_id = p_invoice_id;
+    SELECT COALESCE(SUM(amount_dzd) FILTER (WHERE kind = 'refund'), 0),
+           COALESCE(SUM(amount_dzd) FILTER (WHERE kind = 'reduction'), 0)
+      INTO v_refund, v_reduced
+      FROM credit_notes WHERE invoice_id = p_invoice_id;
+    v_net := GREATEST(v_paid - v_refund, 0);
+
+    UPDATE invoices
+    SET paid_amount_dzd = LEAST(v_net, total_dzd),
+        reduced_amount_dzd = LEAST(v_reduced, total_dzd),
+        payment_status_key = CASE
+            WHEN payment_status_key = 'invoice.status.cancelled' THEN payment_status_key
+            WHEN v_net >= total_dzd - LEAST(v_reduced, total_dzd) THEN 'invoice.status.paid'
+            WHEN v_net > 0 THEN 'invoice.status.partial'
+            ELSE 'invoice.status.unpaid'
+        END,
+        updated_at = NOW()
+    WHERE id = p_invoice_id;
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION sync_invoice_paid_amount()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
-        UPDATE invoices
-        SET paid_amount_dzd = (
-            SELECT COALESCE(SUM(amount_dzd), 0)
-            FROM payments
-            WHERE invoice_id = COALESCE(NEW.invoice_id, OLD.invoice_id)
-              AND tenant_id = COALESCE(NEW.tenant_id, OLD.tenant_id)
-        ),
-        payment_status_key = CASE
-            WHEN (SELECT COALESCE(SUM(amount_dzd), 0) FROM payments WHERE invoice_id = COALESCE(NEW.invoice_id, OLD.invoice_id) AND tenant_id = COALESCE(NEW.tenant_id, OLD.tenant_id)) >=
-                 (SELECT total_dzd FROM invoices WHERE id = COALESCE(NEW.invoice_id, OLD.invoice_id))
-            THEN 'invoice.status.paid'
-            WHEN (SELECT COALESCE(SUM(amount_dzd), 0) FROM payments WHERE invoice_id = COALESCE(NEW.invoice_id, OLD.invoice_id) AND tenant_id = COALESCE(NEW.tenant_id, OLD.tenant_id)) > 0
-            THEN 'invoice.status.partial'
-            ELSE 'invoice.status.unpaid'
-        END,
-        updated_at = NOW()
-        WHERE id = COALESCE(NEW.invoice_id, OLD.invoice_id);
-        RETURN NEW;
-    END IF;
     IF TG_OP = 'DELETE' THEN
-        UPDATE invoices
-        SET paid_amount_dzd = (
-            SELECT COALESCE(SUM(amount_dzd), 0)
-            FROM payments
-            WHERE invoice_id = OLD.invoice_id
-              AND tenant_id = OLD.tenant_id
-        ),
-        payment_status_key = CASE
-            WHEN (SELECT COALESCE(SUM(amount_dzd), 0) FROM payments WHERE invoice_id = OLD.invoice_id AND tenant_id = OLD.tenant_id) >=
-                 (SELECT total_dzd FROM invoices WHERE id = OLD.invoice_id)
-            THEN 'invoice.status.paid'
-            WHEN (SELECT COALESCE(SUM(amount_dzd), 0) FROM payments WHERE invoice_id = OLD.invoice_id AND tenant_id = OLD.tenant_id) > 0
-            THEN 'invoice.status.partial'
-            ELSE 'invoice.status.unpaid'
-        END,
-        updated_at = NOW()
-        WHERE id = OLD.invoice_id;
+        PERFORM recompute_invoice_balance(OLD.invoice_id);
         RETURN OLD;
     END IF;
+    PERFORM recompute_invoice_balance(NEW.invoice_id);
+    RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -2133,6 +2127,248 @@ CREATE INDEX IF NOT EXISTS idx_client_crashes_tenant ON client_crashes(tenant_id
 CREATE INDEX IF NOT EXISTS idx_client_crashes_resolved ON client_crashes(resolved);
 CREATE INDEX IF NOT EXISTS idx_client_crashes_error_type ON client_crashes(error_type);
 CREATE INDEX IF NOT EXISTS idx_client_crashes_platform ON client_crashes(platform);
+
+-- ============================================================================
+-- BILLING, PRICE LIST, DRUG CATALOG AND LETTERHEAD (added 2026-12)
+-- Idempotent: applies to a fresh database and upgrades a deployed one on re-apply.
+-- ============================================================================
+
+-- Patients may share a phone number (families); keep a plain lookup index.
+ALTER TABLE patients DROP CONSTRAINT IF EXISTS uq_patients_tenant_phone;
+
+-- First upgrade only: existing clinics get a billing start date, so work recorded
+-- before invoices were linked to treatments does not show up as unbilled.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'invoices' AND column_name = 'reduced_amount_dzd'
+    ) THEN
+        ALTER TABLE invoices ADD COLUMN reduced_amount_dzd DECIMAL(12, 2) NOT NULL DEFAULT 0.00;
+        UPDATE tenants t
+        SET settings = jsonb_set(COALESCE(t.settings, '{}'::jsonb), '{billing}',
+                                 jsonb_build_object('start_date', TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD')))
+        WHERE EXISTS (SELECT 1 FROM treatment_records r WHERE r.tenant_id = t.id)
+          AND (t.settings -> 'billing') IS NULL;
+    END IF;
+END $$;
+
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS plan_id UUID REFERENCES treatment_plans(id) ON DELETE SET NULL;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS client_request_id UUID;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invoices_client_request
+    ON invoices(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
+
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS is_voided BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- A treatment can sit on only one live invoice line. Older duplicates are unlinked
+-- from the billing guard (the lines themselves are untouched) and reported.
+DO $$
+DECLARE
+    dup RECORD;
+BEGIN
+    FOR dup IN
+        SELECT id, treatment_record_id FROM (
+            SELECT id, treatment_record_id,
+                   ROW_NUMBER() OVER (PARTITION BY tenant_id, treatment_record_id ORDER BY id) AS n
+            FROM invoice_items
+            WHERE treatment_record_id IS NOT NULL AND NOT is_voided
+        ) x WHERE n > 1
+    LOOP
+        RAISE WARNING 'Treatment % was billed more than once; invoice line % voided for the billing guard',
+            dup.treatment_record_id, dup.id;
+        UPDATE invoice_items SET is_voided = TRUE WHERE id = dup.id;
+    END LOOP;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invoice_item_treatment
+    ON invoice_items(tenant_id, treatment_record_id)
+    WHERE treatment_record_id IS NOT NULL AND NOT is_voided;
+
+ALTER TABLE treatment_records ADD COLUMN IF NOT EXISTS client_request_id UUID;
+-- Set by staff for work that was billed outside the system
+ALTER TABLE treatment_records ADD COLUMN IF NOT EXISTS billing_excluded BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS idx_treatment_records_request
+    ON treatment_records(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
+
+ALTER TABLE treatment_plans ADD COLUMN IF NOT EXISTS billing_mode VARCHAR(10) NOT NULL DEFAULT 'per_act'
+    CHECK (billing_mode IN ('per_act', 'package'));
+ALTER TABLE treatment_plans ADD COLUMN IF NOT EXISTS agreed_total_dzd DECIMAL(12, 2)
+    CHECK (agreed_total_dzd IS NULL OR agreed_total_dzd >= 0);
+
+-- Credit notes: 'refund' gives money back, 'reduction' lowers the amount owed.
+ALTER TABLE credit_notes ADD COLUMN IF NOT EXISTS kind VARCHAR(12) NOT NULL DEFAULT 'refund'
+    CHECK (kind IN ('refund', 'reduction'));
+ALTER TABLE credit_notes ADD COLUMN IF NOT EXISTS payment_method_id UUID REFERENCES payment_methods(id) ON DELETE RESTRICT;
+ALTER TABLE credit_notes ADD COLUMN IF NOT EXISTS cash_session_id UUID REFERENCES cash_register_sessions(id) ON DELETE RESTRICT;
+CREATE INDEX IF NOT EXISTS idx_credit_notes_session ON credit_notes(cash_session_id);
+
+CREATE OR REPLACE TRIGGER trg_sync_invoice_credit_notes
+    AFTER INSERT OR UPDATE OR DELETE ON credit_notes
+    FOR EACH ROW
+    EXECUTE FUNCTION sync_invoice_paid_amount();
+
+-- Invoices touched by credit notes issued before notes affected balances.
+SELECT recompute_invoice_balance(x.invoice_id) FROM (SELECT DISTINCT invoice_id FROM credit_notes) x;
+
+-- Money actually moved: payments in, refunds out. Revenue reports read this.
+CREATE OR REPLACE VIEW v_cash_movements AS
+SELECT p.id, p.tenant_id, p.invoice_id, p.payment_method_id, p.payment_date, p.amount_dzd,
+       p.transaction_reference, p.notes, p.created_at
+FROM payments p
+UNION ALL
+SELECT c.id, c.tenant_id, c.invoice_id,
+       COALESCE(c.payment_method_id, (SELECT m.id FROM payment_methods m WHERE m.method_key = 'pay.method.cash')),
+       c.created_at, -c.amount_dzd, c.credit_note_number, c.reason, c.created_at
+FROM credit_notes c
+WHERE c.kind = 'refund';
+
+-- Balance views redefined now that price reductions exist
+CREATE OR REPLACE VIEW v_patient_summary AS
+WITH appt_agg AS (
+    SELECT tenant_id, patient_id, 
+           COUNT(*) AS total_appointments, 
+           MAX(appointment_date) AS last_appointment_date
+    FROM appointments
+    GROUP BY tenant_id, patient_id
+),
+treat_agg AS (
+    SELECT tenant_id, patient_id, 
+           COUNT(*) AS total_treatments
+    FROM treatment_records
+    GROUP BY tenant_id, patient_id
+),
+inv_agg AS (
+    SELECT tenant_id, patient_id, 
+           COALESCE(SUM(total_dzd - reduced_amount_dzd), 0) AS total_billed_dzd,
+           COALESCE(SUM(paid_amount_dzd), 0) AS total_paid_dzd
+    FROM invoices
+    WHERE payment_status_key <> 'invoice.status.cancelled'
+    GROUP BY tenant_id, patient_id
+)
+SELECT 
+    p.tenant_id,
+    p.id,
+    p.patient_code,
+    p.full_name,
+    p.phone,
+    p.email,
+    w.name_key AS wilaya_name_key,
+    COALESCE(a.total_appointments, 0) AS total_appointments,
+    COALESCE(tr.total_treatments, 0) AS total_treatments,
+    COALESCE(i.total_billed_dzd, 0) AS total_billed_dzd,
+    COALESCE(i.total_paid_dzd, 0) AS total_paid_dzd,
+    a.last_appointment_date
+FROM patients p
+LEFT JOIN wilayas w ON p.wilaya_id = w.id
+LEFT JOIN appt_agg a ON p.id = a.patient_id AND p.tenant_id = a.tenant_id
+LEFT JOIN treat_agg tr ON p.id = tr.patient_id AND p.tenant_id = tr.tenant_id
+LEFT JOIN inv_agg i ON p.id = i.patient_id AND p.tenant_id = i.tenant_id;
+
+CREATE OR REPLACE VIEW v_outstanding_invoices AS
+SELECT 
+    i.tenant_id,
+    i.id,
+    i.invoice_number,
+    p.patient_code,
+    p.full_name AS patient_name,
+    i.total_dzd,
+    i.paid_amount_dzd,
+    (i.total_dzd - i.reduced_amount_dzd - i.paid_amount_dzd) AS balance_dzd,
+    i.issue_date,
+    i.due_date,
+    i.payment_status_key
+FROM invoices i
+JOIN patients p ON i.patient_id = p.id AND i.tenant_id = p.tenant_id
+WHERE i.payment_status_key IN ('invoice.status.unpaid', 'invoice.status.partial', 'invoice.status.overdue')
+ORDER BY i.due_date ASC NULLS LAST;
+
+CREATE OR REPLACE VIEW v_financial_overview AS
+WITH monthly_revenue AS (
+    SELECT
+        tenant_id,
+        SUM(total_dzd - reduced_amount_dzd) AS total_revenue_dzd,
+        SUM(paid_amount_dzd) AS collected_revenue_dzd
+    FROM invoices
+    WHERE DATE_TRUNC('month', issue_date) = DATE_TRUNC('month', CURRENT_DATE)
+      AND payment_status_key <> 'invoice.status.cancelled'
+    GROUP BY tenant_id
+),
+monthly_expenses AS (
+    SELECT
+        tenant_id,
+        SUM(amount_dzd) AS total_expenses_dzd
+    FROM expenses
+    WHERE DATE_TRUNC('month', expense_date) = DATE_TRUNC('month', CURRENT_DATE)
+      AND status_key IN ('expense.status.approved', 'expense.status.paid')
+    GROUP BY tenant_id
+),
+inventory_value AS (
+    SELECT
+        tenant_id,
+        SUM(current_stock * unit_cost_dzd) AS inventory_value_dzd
+    FROM inventory_items
+    WHERE status_key = 'item.status.active'
+    GROUP BY tenant_id
+)
+SELECT 
+    t.id AS tenant_id,
+    t.name AS tenant_name,
+    DATE_TRUNC('month', CURRENT_DATE) AS period_month,
+    
+    -- Revenue metrics (pre-aggregated to avoid cross-product fan-out)
+    COALESCE(r.total_revenue_dzd, 0) AS total_revenue_dzd,
+    COALESCE(r.collected_revenue_dzd, 0) AS collected_revenue_dzd,
+    COALESCE(r.total_revenue_dzd - r.collected_revenue_dzd, 0) AS outstanding_revenue_dzd,
+    
+    -- Expense metrics
+    COALESCE(e.total_expenses_dzd, 0) AS total_expenses_dzd,
+    
+    -- Profit calculation
+    (COALESCE(r.collected_revenue_dzd, 0) - COALESCE(e.total_expenses_dzd, 0)) AS net_profit_dzd,
+    
+    -- Inventory value
+    COALESCE(v.inventory_value_dzd, 0) AS inventory_value_dzd
+    
+FROM tenants t
+LEFT JOIN monthly_revenue r ON r.tenant_id = t.id
+LEFT JOIN monthly_expenses e ON e.tenant_id = t.id
+LEFT JOIN inventory_value v ON v.tenant_id = t.id;
+
+ALTER TABLE prescription_items ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
+
+-- Drug catalog (hybrid: NULL tenant_id = shared entry, set = clinic's own)
+CREATE TABLE IF NOT EXISTS medications (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    form VARCHAR(100) NOT NULL DEFAULT '',
+    strength VARCHAR(100) NOT NULL DEFAULT '',
+    usual_dosage VARCHAR(100) NOT NULL DEFAULT '',
+    note TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_medications_tenant ON medications(tenant_id, name);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_medication_tenant
+    ON medications(tenant_id, LOWER(name), LOWER(form), LOWER(strength)) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_medication_system
+    ON medications(LOWER(name), LOWER(form), LOWER(strength)) WHERE tenant_id IS NULL;
+
+-- Identity printed on prescriptions, per prescriber (the clinic part lives in tenants.settings.letterhead)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS print_name VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS print_name_ar VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS print_title VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS print_title_ar VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS order_number VARCHAR(60);
+
+-- Accent- and case-insensitive search key (no extension needed).
+CREATE OR REPLACE FUNCTION fold_text(p_text TEXT)
+RETURNS TEXT AS $$
+    SELECT TRANSLATE(LOWER(p_text),
+        U&'\00E0\00E1\00E2\00E3\00E4\00E5\00E7\00E8\00E9\00EA\00EB\00EC\00ED\00EE\00EF\00F1\00F2\00F3\00F4\00F5\00F6\00F9\00FA\00FB\00FC\00FD\00FF\00C0\00C1\00C2\00C3\00C4\00C5\00C7\00C8\00C9\00CA\00CB\00CC\00CD\00CE\00CF\00D1\00D2\00D3\00D4\00D5\00D6\00D9\00DA\00DB\00DC\00DD',
+        'aaaaaaceeeeiiiinooooouuuuyyaaaaaaceeeeiiiinooooouuuuy')
+$$ LANGUAGE sql IMMUTABLE;
 
 -- ============================================================================
 -- COMPLETION MESSAGE

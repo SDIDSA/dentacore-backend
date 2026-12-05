@@ -10,6 +10,7 @@ const { syncDentistHours } = require('../utils/clinicHours');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { primaryRoleKey } = require('../utils/roleUtil');
 const { EMAIL_NORMALIZE } = require('../utils/email');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -19,10 +20,6 @@ router.use(conflictResolution);
 
 // Apply admin authorization to all routes
 router.use(authorize('auth.role.admin'));
-
-function escapeIlike(str) {
-  return String(str).replace(/([\\%_])/g, '\\$1');
-}
 
 // A user "has" a role when it is assigned via user_roles (the sole source).
 function hasRoleSql(roleKey) {
@@ -69,15 +66,14 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s\-@._]/g, '');
     const results = await db
       .selectFrom('users')
       .select('users.id')
       .where('users.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('users.full_name', 'ilike', `%${sanitized}%`),
-          eb('users.email', 'ilike', `%${sanitized}%`),
+          foldedMatch('users.full_name', query),
+          foldedMatch('users.email', query),
         ])
       )
       .limit(20)
@@ -128,8 +124,8 @@ router.get('/', async (req, res, next) => {
     if (search) {
       const searchFilter = (eb) =>
         eb.or([
-          eb('users.full_name', 'ilike', `%${escapeIlike(search)}%`),
-          eb('users.email', 'ilike', `%${escapeIlike(search)}%`)
+          foldedMatch('users.full_name', search),
+          foldedMatch('users.email', search)
         ]);
       query = query.where(searchFilter);
       countQuery = countQuery.where(searchFilter);

@@ -33,6 +33,10 @@ const creditNoteRoutes = require('./routes/creditNotes');
 const cashRegisterSessionRoutes = require('./routes/cashRegisterSessions');
 const webBookingRoutes = require('./routes/webBookings');
 const clientLogRoutes = require('./routes/clientLogs');
+const clinicalActRoutes = require('./routes/clinicalActs');
+const checkoutRoutes = require('./routes/checkout');
+const medicationRoutes = require('./routes/medications');
+const cashDeskRoutes = require('./routes/cashDesk');
 
 const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./config/swagger');
@@ -220,9 +224,13 @@ app.use('/api/v1/client-logs', clientLogRoutes);
 app.use('/api/v1/crashes', clientLogRoutes);
 app.use('/api/v1/treatment-plans', treatmentPlanRoutes);
 app.use('/api/v1/prescriptions', prescriptionRoutes);
+app.use('/api/v1/reports/cash-desk', cashDeskRoutes);
 app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/odontogram', odontogramRoutes);
+app.use('/api/v1/clinical-acts', mutationLimiter, clinicalActRoutes);
+app.use('/api/v1/checkout', mutationLimiter, checkoutRoutes);
+app.use('/api/v1/medications', mutationLimiter, medicationRoutes);
 
 // Public booking portal — unauthenticated by design; clinic resolved from the
 // subdomain slug in the path, strict per-IP limiter inside the router.

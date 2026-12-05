@@ -113,6 +113,7 @@ describe('DELETE endpoints return 204 with an empty body', () => {
         medication_name: 'Amoxicillin',
         dosage: '500mg',
         frequency: '2x/day',
+        duration_days: 7,
       });
     expect(create.statusCode).toBe(201);
 

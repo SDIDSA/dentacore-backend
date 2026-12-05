@@ -5,6 +5,7 @@ const { authenticate } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -21,16 +22,59 @@ async function tenantRefExists(tenantId, table, id) {
   return !!row;
 }
 
-function escapeIlike(str) {
-  return String(str).replace(/([\\%_])/g, '\\$1');
-}
-
 const SORT_FIELDS_MAP = {
   created_at: 'prescriptions.created_at',
   status_key: 'prescriptions.status_key',
   updated_at: 'prescriptions.updated_at',
 };
 const SORT_ORDERS = ['asc', 'desc'];
+
+const MAX_ITEMS = 30;
+
+/**
+ * Validates prescription lines. Nothing is guessed: a line without a medication,
+ * dosage or a whole number of days is rejected.
+ */
+function normalizeItems(raw) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_ITEMS) {
+    return { error: 'prescription.error.items_required' };
+  }
+  const items = [];
+  for (const [index, it] of raw.entries()) {
+    const medication = String(it?.medication_name ?? '').trim();
+    const dosage = String(it?.dosage ?? '').trim();
+    const duration = String(it?.duration_days ?? it?.duration ?? '').trim();
+    if (!medication || medication.length > 255 || !dosage || dosage.length > 100) {
+      return { error: 'prescription.error.line_incomplete', line: index + 1 };
+    }
+    if (!/^\d{1,3}$/.test(duration) || Number(duration) < 1 || Number(duration) > 365) {
+      return { error: 'prescription.error.invalid_duration', line: index + 1 };
+    }
+    items.push({
+      medication_name: medication,
+      dosage,
+      frequency_key: String(it.frequency_key || it.frequency || 'prescription.frequency.once_daily').slice(0, 50),
+      duration_days: Number(duration),
+      instructions: it.instructions ? String(it.instructions) : null,
+      sort_order: index,
+    });
+  }
+  return { items };
+}
+
+function withLegacyFields(header, items) {
+  const first = items[0];
+  return {
+    ...header,
+    ...(first ? {
+      medication_name: first.medication_name,
+      dosage: first.dosage,
+      frequency: first.frequency_key,
+      duration: String(first.duration_days),
+    } : {}),
+    items,
+  };
+}
 
 // Search prescriptions
 router.get('/search', async (req, res, next) => {
@@ -40,7 +84,6 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('prescriptions')
       .select('prescriptions.id')
@@ -49,9 +92,9 @@ router.get('/search', async (req, res, next) => {
       .where('prescriptions.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('prescription_items.medication_name', 'ilike', `%${sanitized}%`),
-          eb('prescriptions.prescription_number', 'ilike', `%${sanitized}%`),
-          eb('patients.full_name', 'ilike', `%${sanitized}%`),
+          foldedMatch('prescription_items.medication_name', query),
+          foldedMatch('prescriptions.prescription_number', query),
+          foldedMatch('patients.full_name', query),
         ])
       )
       .distinct()
@@ -103,8 +146,8 @@ router.get('/',
           .leftJoin('prescription_items', 'prescriptions.id', 'prescription_items.prescription_id')
           .where((eb) =>
             eb.or([
-              eb('prescription_items.medication_name', 'ilike', `%${escapeIlike(search)}%`),
-              eb('prescriptions.prescription_number', 'ilike', `%${escapeIlike(search)}%`),
+              foldedMatch('prescription_items.medication_name', search),
+              foldedMatch('prescriptions.prescription_number', search),
             ])
           )
           .distinct();
@@ -180,6 +223,7 @@ router.get('/batch',
         .selectAll()
         .where('prescription_id', 'in', pIds)
         .where('tenant_id', '=', req.tenantId)
+        .orderBy('sort_order', 'asc')
         .orderBy('created_at', 'asc')
         .execute();
 
@@ -244,6 +288,7 @@ router.get('/:id',
         .selectAll()
         .where('prescription_id', '=', item.id)
         .where('tenant_id', '=', req.tenantId)
+        .orderBy('sort_order', 'asc')
         .orderBy('created_at', 'asc')
         .execute();
 
@@ -283,30 +328,21 @@ router.post('/',
     try {
       const { patient_id, notes, status_key } = req.body;
 
-      // Extract items or convert legacy single-drug fields
-      let itemsList = [];
-      if (Array.isArray(req.body.items) && req.body.items.length > 0) {
-        itemsList = req.body.items.map(it => ({
-          medication_name: it.medication_name,
-          dosage: it.dosage,
-          frequency_key: it.frequency_key || it.frequency || 'prescription.frequency.once_daily',
-          duration_days: Math.max(1, Number.parseInt(it.duration_days || (it.duration ? parseInt(it.duration, 10) : 7), 10) || 7),
-          instructions: it.instructions || null,
-        }));
-      } else if (req.body.medication_name) {
-        itemsList = [{
+      // Multi-line payload, or the legacy single-drug fields
+      const rawItems = Array.isArray(req.body.items) && req.body.items.length > 0
+        ? req.body.items
+        : (req.body.medication_name ? [{
           medication_name: req.body.medication_name,
-          dosage: req.body.dosage || '1 unit',
-          frequency_key: req.body.frequency_key || req.body.frequency || 'prescription.frequency.once_daily',
-          duration_days: Math.max(1, Number.parseInt(req.body.duration_days || (req.body.duration ? parseInt(req.body.duration, 10) : 7), 10) || 7),
-          instructions: req.body.instructions || null,
-        }];
-      } else {
-        return res.status(400).json({
-          error: 'validation.error',
-          details: 'Prescription must contain either items array or medication_name'
-        });
+          dosage: req.body.dosage,
+          frequency_key: req.body.frequency_key || req.body.frequency,
+          duration_days: req.body.duration_days ?? req.body.duration,
+          instructions: req.body.instructions,
+        }] : []);
+      const parsed = normalizeItems(rawItems);
+      if (parsed.error) {
+        return res.status(400).json({ error: parsed.error, line: parsed.line });
       }
+      const itemsList = parsed.items;
 
       const result = await db.transaction().execute(async (trx) => {
         const patient = await trx
@@ -366,7 +402,8 @@ router.post('/',
           dosage: it.dosage,
           frequency_key: it.frequency_key,
           duration_days: it.duration_days,
-          instructions: it.instructions || null
+          instructions: it.instructions,
+          sort_order: it.sort_order
         }));
 
         const createdItems = await trx
@@ -414,13 +451,15 @@ router.post('/',
   }
 );
 
-// Update prescription header
+// Update prescription: header fields and, when `items` is sent, the full list of lines
 router.patch('/:id',
   param('id').isUUID(),
-  body('notes').optional().isString(),
+  body('notes').optional({ values: 'null' }).isString(),
+  body('patient_id').optional().isUUID(),
   body('status_key').optional().isIn([
     'prescription.status.active', 'prescription.status.completed', 'prescription.status.cancelled'
   ]),
+  body('items').optional().isArray(),
   async (req, res, next) => {
     try {
       const errors = validationResult(req);
@@ -441,52 +480,76 @@ router.patch('/:id',
 
       if (res.conflictCheck(current)) return;
 
-      const { notes, status_key } = req.body;
+      const { notes, status_key, patient_id } = req.body;
+      let parsed = null;
+      if (req.body.items !== undefined) {
+        parsed = normalizeItems(req.body.items);
+        if (parsed.error) {
+          return res.status(400).json({ error: parsed.error, line: parsed.line });
+        }
+      }
+
       const updateData = {};
       if (notes !== undefined) updateData.notes = notes;
       if (status_key !== undefined) updateData.status_key = status_key;
-
-      if (Object.keys(updateData).length === 0) {
-        return res.json(current);
+      if (patient_id !== undefined && patient_id !== current.patient_id) {
+        const patient = await db
+          .selectFrom('patients')
+          .select('id')
+          .where('id', '=', patient_id)
+          .where('tenant_id', '=', req.tenantId)
+          .executeTakeFirst();
+        if (!patient) {
+          return res.status(400).json({ error: 'validation.error', details: 'patient_id is invalid' });
+        }
+        updateData.patient_id = patient_id;
       }
-      updateData.updated_at = new Date();
 
-      const item = await db
-        .updateTable('prescriptions')
-        .set(updateData)
-        .where('id', '=', req.params.id)
-        .where('tenant_id', '=', req.tenantId)
-        .returningAll()
-        .executeTakeFirst();
+      const { header, items } = await db.transaction().execute(async (trx) => {
+        let row = current;
+        if (parsed || Object.keys(updateData).length > 0) {
+          row = await trx
+            .updateTable('prescriptions')
+            .set({ ...updateData, updated_at: new Date() })
+            .where('id', '=', req.params.id)
+            .where('tenant_id', '=', req.tenantId)
+            .returningAll()
+            .executeTakeFirst();
+        }
+        if (parsed) {
+          await trx
+            .deleteFrom('prescription_items')
+            .where('prescription_id', '=', row.id)
+            .where('tenant_id', '=', req.tenantId)
+            .execute();
+          await trx
+            .insertInto('prescription_items')
+            .values(parsed.items.map((it) => ({ ...it, tenant_id: req.tenantId, prescription_id: row.id })))
+            .execute();
+        }
+        const lines = await trx
+          .selectFrom('prescription_items')
+          .selectAll()
+          .where('prescription_id', '=', row.id)
+          .where('tenant_id', '=', req.tenantId)
+          .orderBy('sort_order', 'asc')
+          .orderBy('created_at', 'asc')
+          .execute();
+        return { header: row, items: lines };
+      });
 
-      if (req.audit) {
+      if (req.audit && (parsed || Object.keys(updateData).length > 0)) {
         await req.audit.log({
           action: 'UPDATE',
           entityType: 'prescriptions',
-          entityId: item.id,
+          entityId: header.id,
           tenantId: req.tenantId,
           oldValues: current,
-          newValues: item,
+          newValues: parsed ? { ...header, items } : header,
         });
       }
 
-      const items = await db
-        .selectFrom('prescription_items')
-        .selectAll()
-        .where('prescription_id', '=', item.id)
-        .where('tenant_id', '=', req.tenantId)
-        .orderBy('created_at', 'asc')
-        .execute();
-
-      item.items = items;
-      if (items.length > 0) {
-        item.medication_name = items[0].medication_name;
-        item.dosage = items[0].dosage;
-        item.frequency = items[0].frequency_key;
-        item.duration = String(items[0].duration_days);
-      }
-
-      res.json(item);
+      res.json(withLegacyFields(header, items));
     } catch (error) {
       next(error);
     }

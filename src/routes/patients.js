@@ -7,14 +7,13 @@ const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { generateCsv, sendCsv, sanitizeCsvValue } = require('../utils/csv');
 
+const { fold } = require('../utils/text');
+const { patientBilling, BALANCE_SQL } = require('../utils/billing');
+const { foldedMatch } = require('../utils/search');
 const router = express.Router();
 
 router.use(authenticate);
 router.use(conflictResolution);
-
-function escapeIlike(str) {
-  return String(str).replace(/([\\%_])/g, '\\$1');
-}
 
 // Get all patients
 router.get('/', async (req, res, next) => {
@@ -33,11 +32,11 @@ router.get('/', async (req, res, next) => {
       .where('patients.tenant_id', '=', req.tenantId)
 
     if (search) {
-      const sanitized = search.replace(/[^a-zA-Z0-9\s-]/g, '');
       const searchFilter = (eb) =>
         eb.or([
-          eb(sql`to_tsvector('simple', patients.full_name)`, '@@', sql`plainto_tsquery('simple', ${sanitized})`),
-          eb('patients.patient_code', 'ilike', `%${escapeIlike(sanitized)}%`)
+          foldedMatch('patients.full_name', search),
+          foldedMatch('patients.patient_code', search),
+          foldedMatch('patients.phone', search)
         ]);
       query = query.where(searchFilter);
       countQuery = countQuery.where(searchFilter);
@@ -69,17 +68,16 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('patients')
       .select(['patients.id'])
       .where('patients.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb(sql`to_tsvector('simple', patients.full_name)`, '@@', sql`plainto_tsquery('simple', ${sanitized})`),
-          eb('patients.patient_code', 'ilike', `%${escapeIlike(sanitized)}%`),
-          eb('patients.phone', 'ilike', `%${escapeIlike(sanitized)}%`),
-          eb('patients.email', 'ilike', `%${escapeIlike(sanitized)}%`),
+          foldedMatch('patients.full_name', query),
+          foldedMatch('patients.patient_code', query),
+          foldedMatch('patients.phone', query),
+          foldedMatch('patients.email', query),
         ])
       )
       .limit(20)
@@ -152,6 +150,45 @@ router.get('/batch', async (req, res, next) => {
       .execute();
 
     res.json(patients);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Unbilled work, open invoices and balance of one patient
+router.get('/:id/billing', async (req, res, next) => {
+  try {
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) {
+      return res.status(400).json({ error: 'validation.error' });
+    }
+    const patient = await db
+      .selectFrom('patients')
+      .select(['id', 'full_name', 'patient_code'])
+      .where('id', '=', req.params.id)
+      .where('tenant_id', '=', req.tenantId)
+      .executeTakeFirst();
+    if (!patient) return res.status(404).json({ error: 'patient.error.not_found' });
+    res.json({ patient, ...(await patientBilling(db, req.tenantId, patient.id)) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Patients already using a phone number: lets clients warn about a possible duplicate
+// (a shared family number is allowed).
+router.get('/phone-matches', async (req, res, next) => {
+  try {
+    const phone = String(req.query.phone || '').trim();
+    if (!/^\+213\d{9}$/.test(phone)) return res.json([]);
+    const rows = await db
+      .selectFrom('patients')
+      .select(['id', 'patient_code', 'full_name', 'date_of_birth', 'phone'])
+      .where('tenant_id', '=', req.tenantId)
+      .where('phone', '=', phone)
+      .orderBy('full_name')
+      .limit(20)
+      .execute();
+    res.json(rows);
   } catch (error) {
     next(error);
   }
@@ -651,7 +688,8 @@ router.get('/:id/detail', async (req, res, next) => {
         'invoices.discount_dzd',
         'invoices.total_dzd',
         'invoices.paid_amount_dzd',
-        sql`invoices.total_dzd - invoices.paid_amount_dzd`.as('balance_dzd'),
+        'invoices.reduced_amount_dzd',
+        BALANCE_SQL.as('balance_dzd'),
         'invoices.payment_status_key',
         'invoices.notes',
       ])
@@ -779,6 +817,20 @@ router.post('/import',
         }
 
         try {
+          // phones may be shared, so a repeated import is detected by phone AND name
+          const importPhone = phoneIdx >= 0 ? cols[phoneIdx]?.replace(/^"|"$/g, '').trim() || null : null;
+          if (importPhone) {
+            const sameNumber = await db
+              .selectFrom('patients')
+              .select('full_name')
+              .where('tenant_id', '=', req.tenantId)
+              .where('phone', '=', importPhone)
+              .execute();
+            if (sameNumber.some((p) => fold(p.full_name) === fold(fullName))) {
+              errors.push({ row: i + 1, error: 'error.duplicate_entry' });
+              continue;
+            }
+          }
           const result = await db
             .insertInto('patients')
             .values({

@@ -7,6 +7,7 @@ const multer = require('multer');
 const { sql } = require('kysely');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { validateFile, uploadToCloudinary, MAX_FILE_SIZE } = require('../utils/upload');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -20,14 +21,13 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('media')
       .select('media.id')
       .where('media.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('media.original_filename', 'ilike', `%${sanitized}%`),
+          foldedMatch('media.original_filename', query),
         ])
       )
       .limit(20)

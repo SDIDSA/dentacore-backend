@@ -8,6 +8,7 @@ const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const cloudinary = require('../config/cloudinary');
 const multer = require('multer');
 const { validateFile, uploadToCloudinary, MAX_FILE_SIZE } = require('../utils/upload');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 
@@ -22,15 +23,14 @@ router.get('/search', async (req, res, next) => {
       return res.json([]);
     }
 
-    const sanitized = query.replace(/[^a-zA-Z0-9\s-]/g, '');
     const results = await db
       .selectFrom('xrays')
       .select('xrays.id')
       .where('xrays.tenant_id', '=', req.tenantId)
       .where((eb) =>
         eb.or([
-          eb('xrays.description', 'ilike', `%${sanitized}%`),
-          eb('xrays.tooth_number', 'ilike', `%${sanitized}%`),
+          foldedMatch('xrays.description', query),
+          foldedMatch('xrays.tooth_number', query),
         ])
       )
       .limit(20)

@@ -157,9 +157,11 @@ sudo bash prod.sh --systemd                                                     
 curl -s http://127.0.0.1:4000/health
 ```
 
-`db.sql` is idempotent (`IF NOT EXISTS`) — it creates new tables/indexes but does **not** alter
-existing columns. If a release changes an existing table, it must ship the matching `ALTER`
-statements, applied by hand with psql before restarting.
+`db.sql` is idempotent: re-applying it creates new tables and indexes, and its upgrade block (at the
+end of the file) alters existing tables where a release needs it. `prod.sh` does not stop on a schema
+error: if it prints `WARNING: schema apply returned non-zero`, the upgrade is incomplete. Read the
+psql output below the warning, fix it and re-run. Release-specific effects are listed in the
+deployment guide.
 
 Rollback: stop the service, unzip the previous version's zip the same way, re-run
 `sudo bash prod.sh --systemd`; if the schema moved, restore the pre-update dump.

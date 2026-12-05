@@ -315,3 +315,32 @@ SELECT NULL, 'inv.instruments.rotary', p.id, 'Rotary instruments and burs', TRUE
 FROM inventory_categories p
 WHERE p.category_key = 'inv.instruments' AND p.tenant_id IS NULL
   AND NOT EXISTS (SELECT 1 FROM inventory_categories WHERE tenant_id IS NULL AND category_key = 'inv.instruments.rotary');
+
+-- Starter dental price list: shared entries with no price. A clinic that sets a price
+-- gets its own copy. (Names are French, like other generated copy; ASCII-escaped for psql.)
+INSERT INTO clinical_acts (tenant_id, category_id, act_code, name, standard_cost_dzd, default_duration_minutes)
+SELECT NULL, c.id, v.code, v.name, 0, v.minutes
+FROM (VALUES
+  ('DEN-001', 'Consultation'::text, 'cat.preventive', 20),
+  ('DEN-002', U&'D\00E9tartrage'::text, 'cat.preventive.cleaning', 30),
+  ('DEN-003', 'Application de fluor'::text, 'cat.preventive.fluoride', 15),
+  ('DEN-004', 'Scellement de sillons'::text, 'cat.preventive.sealants', 30),
+  ('DEN-005', 'Obturation composite une face'::text, 'cat.restorative.filling', 30),
+  ('DEN-006', 'Obturation composite deux faces'::text, 'cat.restorative.filling', 45),
+  ('DEN-007', 'Obturation composite trois faces'::text, 'cat.restorative.filling', 60),
+  ('DEN-008', U&'Traitement endodontique monoradicul\00E9e'::text, 'cat.endodontics.root_canal', 45),
+  ('DEN-009', U&'Traitement endodontique pluriradicul\00E9e'::text, 'cat.endodontics.root_canal', 90),
+  ('DEN-010', 'Extraction simple'::text, 'cat.surgery.extraction', 30),
+  ('DEN-011', 'Extraction chirurgicale'::text, 'cat.surgery.extraction', 60),
+  ('DEN-012', 'Extraction dent temporaire'::text, 'cat.surgery.extraction', 20),
+  ('DEN-013', U&'Couronne c\00E9ramo-m\00E9tallique'::text, 'cat.restorative.crown', 60),
+  ('DEN-014', 'Couronne zircone'::text, 'cat.restorative.crown', 60),
+  ('DEN-015', U&'Bridge (par \00E9l\00E9ment)'::text, 'cat.restorative.bridge', 60),
+  ('DEN-016', U&'Proth\00E8se amovible'::text, 'cat.prosthodontics', 60),
+  ('DEN-017', 'Pose d''implant'::text, 'cat.surgery.implant', 90),
+  ('DEN-018', 'Blanchiment dentaire'::text, 'cat.cosmetic.whitening', 45),
+  ('DEN-019', 'Facette'::text, 'cat.cosmetic.veneers', 60),
+  ('DEN-020', U&'Radiographie r\00E9troalv\00E9olaire'::text, 'cat.preventive', 10)
+) AS v(code, name, category_key, minutes)
+LEFT JOIN treatment_categories c ON c.tenant_id IS NULL AND c.category_key = v.category_key
+WHERE NOT EXISTS (SELECT 1 FROM clinical_acts a WHERE a.tenant_id IS NULL AND a.act_code = v.code);

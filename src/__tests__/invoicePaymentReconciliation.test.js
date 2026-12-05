@@ -104,7 +104,7 @@ describe('Payment <-> invoice reconciliation', () => {
     expect(invoice.payment_status_key).toBe('invoice.status.partial');
   });
 
-  it('PATCHing a payment beyond the remaining balance is rejected with 400', async () => {
+  it('PATCHing a payment amount is rejected: the ledger is immutable', async () => {
     if (!dbAvailable || !paymentId) return;
     const res = await request(app)
       .patch(`/api/v1/payments/${paymentId}`)
@@ -112,7 +112,7 @@ describe('Payment <-> invoice reconciliation', () => {
       .send({ amount_dzd: INVOICE_TOTAL + 5000 });
 
     expect(res.statusCode).toBe(400);
-    expect(res.body.error).toMatch(/validation/i);
+    expect(res.body.error).toBe('payment.error.immutable');
   });
 
   it('deleting a payment is rejected with 405 Method Not Allowed', async () => {

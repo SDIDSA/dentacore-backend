@@ -1,6 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorize } = require('../middleware/auth');
+const { openCashSessionId } = require('../utils/cashSession');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -154,9 +155,12 @@ router.get('/:id',
 
 // POST / - Create credit note
 router.post('/',
+  authorize('auth.role.admin'),
   body('invoice_id').isUUID(),
   body('amount_dzd').isFloat({ min: 0.01 }),
   body('reason').trim().notEmpty(),
+  body('kind').optional().isIn(['refund', 'reduction']),
+  body('payment_method_key').optional().isString(),
   async (req, res, next) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -164,56 +168,92 @@ router.post('/',
     }
 
     try {
-      const { invoice_id, amount_dzd, reason } = req.body;
+      const { invoice_id, reason } = req.body;
+      const amount = Number(req.body.amount_dzd);
+      const kind = req.body.kind || 'refund';
+      const methodKey = kind === 'refund' ? (req.body.payment_method_key || 'pay.method.cash') : null;
 
-      const invoice = await db
-        .selectFrom('invoices')
-        .selectAll()
-        .where('id', '=', invoice_id)
-        .where('tenant_id', '=', req.tenantId)
-        .executeTakeFirst();
+      const outcome = await db.transaction().execute(async (trx) => {
+        await sql`SELECT pg_advisory_xact_lock(hashtext(${'cn:' + req.tenantId}))`.execute(trx);
 
-      if (!invoice) {
-        return res.status(404).json({ error: 'invoice.error.not_found', message: 'Invoice not found' });
-      }
+        const invoice = await trx
+          .selectFrom('invoices')
+          .selectAll()
+          .where('id', '=', invoice_id)
+          .where('tenant_id', '=', req.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!invoice) return { status: 404, body: { error: 'invoice.error.not_found' } };
+        if (invoice.payment_status_key === 'invoice.status.cancelled') {
+          return { status: 400, body: { error: 'invoice.error.cancelled' } };
+        }
 
-      const amount = Number(amount_dzd);
-      const paidAmount = Number(invoice.paid_amount_dzd);
-      if (amount > paidAmount) {
-        return res.status(400).json({
-          error: 'credit_note.error.exceeds_paid_amount',
-          message: `Credit note amount (${amount}) exceeds invoice paid amount (${paidAmount})`
-        });
-      }
+        // paid_amount_dzd is already net of earlier refunds, so the limits are cumulative
+        const paid = Number(invoice.paid_amount_dzd);
+        const balance = Number(invoice.total_dzd) - Number(invoice.reduced_amount_dzd) - paid;
+        if (kind === 'refund' && amount > paid) {
+          return {
+            status: 400,
+            body: {
+              error: 'credit_note.error.exceeds_paid_amount',
+              message: `Refund (${amount}) exceeds the money held on the invoice (${paid})`
+            }
+          };
+        }
+        if (kind === 'reduction' && amount > balance) {
+          return {
+            status: 400,
+            body: {
+              error: 'credit_note.error.exceeds_balance',
+              message: `Reduction (${amount}) exceeds the outstanding balance (${balance})`
+            }
+          };
+        }
 
-      const creditNoteNumber = await generateCreditNoteNumber(req.tenantId);
+        let methodId = null;
+        if (methodKey) {
+          const method = await trx
+            .selectFrom('payment_methods')
+            .select('id')
+            .where('method_key', '=', methodKey)
+            .executeTakeFirst();
+          if (!method) {
+            return { status: 400, body: { error: 'validation.error', details: 'Invalid payment method key' } };
+          }
+          methodId = method.id;
+        }
 
-      const created = await db
-        .insertInto('credit_notes')
-        .values({
-          tenant_id: req.tenantId,
-          credit_note_number: creditNoteNumber,
-          invoice_id: invoice.id,
-          patient_id: invoice.patient_id,
-          amount_dzd: amount,
-          reason,
-          issued_by: req.userId || req.user?.id || null,
-          created_at: sql`NOW()`
-        })
-        .returningAll()
-        .executeTakeFirst();
+        const row = await trx
+          .insertInto('credit_notes')
+          .values({
+            tenant_id: req.tenantId,
+            credit_note_number: await generateCreditNoteNumber(req.tenantId, trx),
+            invoice_id: invoice.id,
+            patient_id: invoice.patient_id,
+            amount_dzd: amount,
+            reason,
+            kind,
+            payment_method_id: methodId,
+            cash_session_id: methodKey ? await openCashSessionId(trx, req.tenantId, methodKey) : null,
+            issued_by: req.userId || req.user?.id || null,
+            created_at: sql`NOW()`
+          })
+          .returningAll()
+          .executeTakeFirst();
+        return { status: 201, body: { ...row, payment_method_key: methodKey } };
+      });
 
-      if (req.audit) {
+      if (outcome.status === 201 && req.audit) {
         await req.audit.log({
           action: 'CREATE',
           entityType: 'credit_notes',
-          entityId: created.id,
+          entityId: outcome.body.id,
           tenantId: req.tenantId,
-          newValues: created
+          newValues: outcome.body
         }, db);
       }
 
-      res.status(201).json(created);
+      res.status(outcome.status).json(outcome.body);
     } catch (error) {
       next(error);
     }

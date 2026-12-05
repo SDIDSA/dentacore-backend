@@ -62,7 +62,7 @@ router.get('/revenue/monthly', async (req, res, next) => {
     const months = Math.max(1, Math.min(Number.parseInt(req.query.months) || 12, 60));
 
     const data = await db
-      .selectFrom('payments')
+      .selectFrom('v_cash_movements as payments')
       .select([
         sql`to_char(DATE_TRUNC('month', payment_date), 'YYYY-MM')`.as('month'),
         db.fn.count('id').as('transaction_count'),
@@ -223,7 +223,7 @@ router.get('/plans/summary', async (req, res, next) => {
 router.get('/revenue/by-method', async (req, res, next) => {
   try {
     let query = db
-      .selectFrom('payments')
+      .selectFrom('v_cash_movements as payments')
       .innerJoin('payment_methods', 'payments.payment_method_id', 'payment_methods.id')
       .select([
         'payment_methods.method_key as payment_method',
@@ -299,7 +299,7 @@ router.get('/dentist/stats', async (req, res, next) => {
 router.get('/revenue/export', async (req, res, next) => {
   try {
     let query = db
-      .selectFrom('payments')
+      .selectFrom('v_cash_movements as payments')
       .leftJoin('invoices', 'payments.invoice_id', 'invoices.id')
       .leftJoin('patients', 'invoices.patient_id', 'patients.id')
       .innerJoin('payment_methods', 'payments.payment_method_id', 'payment_methods.id')

@@ -234,7 +234,7 @@ describe('Public booking portal', () => {
     expect(['public.booking.slot_taken', 'public.booking.slot_unavailable']).toContain(res.body.error);
   });
 
-  it('caps one upcoming booking per phone number', async () => {
+  it('caps one upcoming booking per person (phone + name)', async () => {
     if (!dbAvailable || !ctx.bookedWhen) return;
     // grab another free slot first (any remaining), then a third attempt with phone #1
     const slotsRes = await request(app)
@@ -252,7 +252,7 @@ describe('Public booking portal', () => {
     const res = await request(app)
       .post(`${base}/${ctx.tenant.subdomain}/bookings`)
       .send({
-        full_name: 'Guest Visitor Again',
+        full_name: 'Guest Visitor',
         phone: '+213555000111', // already has an upcoming booking
         dentist_id: ctx.dentistId,
         appointment_date: when,
