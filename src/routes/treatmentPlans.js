@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const { sql } = require('kysely');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, authorize, clinicalStaff } = require('../middleware/auth');
 const {
   BillingError, sendBillingError, lockRequest, createInvoice, loadInvoice, money,
 } = require('../utils/billing');
@@ -236,6 +236,7 @@ router.get('/:id',
 
 // Create treatment plan
 router.post('/',
+  clinicalStaff,
   body('patient_id').isUUID(),
   body('plan_name').trim().notEmpty(),
   body('description').optional().isString(),
@@ -289,6 +290,7 @@ router.post('/',
 
 // Update treatment plan
 router.patch('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   body('plan_name').optional().trim().notEmpty(),
   body('description').optional().isString(),
@@ -444,6 +446,7 @@ router.post('/:id/invoice',
 
 // Delete treatment plan
 router.delete('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   async (req, res, next) => {
     try {
@@ -490,6 +493,7 @@ router.delete('/:id',
 
 // Add treatment record to a plan
 router.post('/:id/treatments',
+  clinicalStaff,
   param('id').isUUID(),
   body('treatment_id').isUUID(),
   async (req, res, next) => {
@@ -547,6 +551,7 @@ router.post('/:id/treatments',
 
 // Remove treatment record from a plan
 router.delete('/:id/treatments/:treatmentId',
+  clinicalStaff,
   param('id').isUUID(),
   param('treatmentId').isUUID(),
   async (req, res, next) => {

@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, clinicalStaff } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -308,6 +308,7 @@ router.post('/upload',
 );
 
 router.patch('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   body('tooth_number').optional().isIn(VALID_TOOTH_NUMBERS),
   body('description').optional().isString(),
@@ -366,6 +367,7 @@ router.patch('/:id',
 );
 
 router.delete('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

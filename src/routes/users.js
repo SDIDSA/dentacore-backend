@@ -2,7 +2,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const rateLimit = require('express-rate-limit');
 const { body, validationResult } = require('express-validator');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, adminOnly } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -18,8 +18,13 @@ const router = express.Router();
 router.use(authenticate);
 router.use(conflictResolution);
 
-// Apply admin authorization to all routes
-router.use(authorize('auth.role.admin'));
+// Accounts are admin business, with one exception: every staff member books appointments and
+// records work against a dentist, so all of them may read the dentist list (ids, then batch).
+// Anyone but an admin gets dentists only, and none of their contact details.
+const isDirectoryRead = (req) => req.method === 'GET' && (req.path === '/' || req.path === '/batch');
+router.use((req, res, next) => (isDirectoryRead(req) ? next() : adminOnly(req, res, next)));
+
+const isAdmin = (req) => req.user.role_keys.includes('auth.role.admin');
 
 // A user "has" a role when it is assigned via user_roles (the sole source).
 function hasRoleSql(roleKey) {
@@ -110,6 +115,7 @@ router.get('/', async (req, res, next) => {
   try {
     const { search, role } = req.query;
     const pag = parsePagination(req);
+    const admin = isAdmin(req);
 
     let query = db
       .selectFrom('users')
@@ -121,11 +127,17 @@ router.get('/', async (req, res, next) => {
       .select(sql`COUNT(*)`.as('count'))
       .where('users.tenant_id', '=', req.tenantId);
 
+    if (!admin) {
+      query = query.where(hasRoleSql('auth.role.dentist'));
+      countQuery = countQuery.where(hasRoleSql('auth.role.dentist'));
+    }
+
     if (search) {
       const searchFilter = (eb) =>
         eb.or([
           foldedMatch('users.full_name', search),
-          foldedMatch('users.email', search)
+          // matching on e-mail would let non-admins probe addresses they cannot read
+          ...(admin ? [foldedMatch('users.email', search)] : [])
         ]);
       query = query.where(searchFilter);
       countQuery = countQuery.where(searchFilter);
@@ -133,6 +145,7 @@ router.get('/', async (req, res, next) => {
 
     if (role) {
       query = query.where(hasRoleSql(role));
+      countQuery = countQuery.where(hasRoleSql(role));
     }
 
     const users = await query
@@ -165,27 +178,28 @@ router.get('/batch', async (req, res, next) => {
       return res.json([]);
     }
 
-    const users = await db
+    const admin = isAdmin(req);
+    let query = db
       .selectFrom('users')
       .leftJoin('wilayas', 'users.wilaya_id', 'wilayas.id')
-      .select([
-        'users.id',
+      .select(['users.id', 'users.full_name', 'users.status_key', roleKeysArray(), roleIdsArray()])
+      .where('users.id', 'in', idArray)
+      .where('users.tenant_id', '=', req.tenantId);
+
+    query = admin
+      ? query.select([
         'users.email',
-        'users.full_name',
         'users.phone',
         'users.wilaya_id',
         'users.address',
-        'users.status_key',
         'users.last_login_at',
         'users.created_at',
         'users.updated_at',
         'wilayas.name_key as wilaya_name_key',
-        roleKeysArray(),
-        roleIdsArray()
       ])
-      .where('users.id', 'in', idArray)
-      .where('users.tenant_id', '=', req.tenantId)
-      .execute();
+      : query.where(hasRoleSql('auth.role.dentist'));
+
+    const users = await query.execute();
 
     res.json(users.map(decorateUser));
   } catch (error) {

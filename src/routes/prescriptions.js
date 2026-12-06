@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const { sql } = require('kysely');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, clinicalStaff } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const db = require('../config/database');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
@@ -309,6 +309,7 @@ router.get('/:id',
 
 // Create prescription (supports multi-drug line items and legacy single-drug fallback)
 router.post('/',
+  clinicalStaff,
   body('patient_id').isUUID(),
   body('items').optional().isArray({ min: 1 }),
   body('items.*.medication_name').optional().trim().notEmpty(),
@@ -453,6 +454,7 @@ router.post('/',
 
 // Update prescription: header fields and, when `items` is sent, the full list of lines
 router.patch('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   body('notes').optional({ values: 'null' }).isString(),
   body('patient_id').optional().isUUID(),
@@ -558,6 +560,7 @@ router.patch('/:id',
 
 // Delete prescription
 router.delete('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

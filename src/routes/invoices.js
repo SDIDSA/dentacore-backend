@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, adminOnly, frontDesk } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -251,6 +251,7 @@ router.get('/:id',
 
 // Create invoice
 router.post('/',
+  frontDesk,
   body('patient_id').isUUID(),
   body('issue_date').isISO8601(),
   body('due_date').optional().isISO8601(),
@@ -363,6 +364,7 @@ router.post('/',
 
 // Update invoice status
 router.patch('/:id/status',
+  frontDesk,
   param('id').isUUID(),
    body('payment_status_key').isIn(VALID_PAYMENT_STATUS_KEYS),
   async (req, res, next) => {
@@ -448,6 +450,7 @@ router.patch('/:id/status',
 );
 
 const updateInvoice = [
+  frontDesk,
   param('id').isUUID(),
   body('patient_id').optional().isUUID(),
   body('issue_date').optional().isISO8601(),
@@ -546,6 +549,7 @@ router.put('/:id', ...updateInvoice);
 
 // Delete invoice
 router.delete('/:id',
+  adminOnly,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

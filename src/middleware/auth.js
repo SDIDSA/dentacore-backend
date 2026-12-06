@@ -158,4 +158,10 @@ async function cleanupExpiredTokens() {
 // Run cleanup every hour
 setInterval(cleanupExpiredTokens, 60 * 60 * 1000).unref();
 
-module.exports = { authenticate, authorize };
+// Role gates for clinic records (reading stays open to every clinic role). A user holding
+// several roles gets the union.
+const adminOnly = authorize('auth.role.admin');
+const clinicalStaff = authorize('auth.role.admin', 'auth.role.dentist');
+const frontDesk = authorize('auth.role.admin', 'auth.role.receptionist');
+
+module.exports = { authenticate, authorize, adminOnly, clinicalStaff, frontDesk };

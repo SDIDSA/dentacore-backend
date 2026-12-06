@@ -8,12 +8,14 @@ const db = require('../config/database');
 const { toCsvRow, sanitizeCsvValue, sendCsv } = require('../utils/csv');
 const { fold } = require('../utils/text');
 const { money, BALANCE_SQL } = require('../utils/billing');
+const { foldedMatch } = require('../utils/search');
 
 const router = express.Router();
 router.use(authenticate);
 router.use(authorize('auth.role.admin', 'auth.role.receptionist'));
 
-const LIMIT = 5000;
+// the totals always cover the whole range; only the returned lists are cut
+const listLimit = () => Number(process.env.CASH_DESK_LIST_LIMIT) || 5000;
 const localDay = (column) => sql`(${sql.ref(column)} AT TIME ZONE 'Africa/Algiers')::date`;
 
 function between(builder, column, from, to) {
@@ -23,11 +25,15 @@ function between(builder, column, from, to) {
   return q;
 }
 
-function forPatient(rows, term) {
-  const key = fold(term);
-  if (!key) return rows;
-  return rows.filter((r) => [r.patient_name, r.patient_code, r.phone].some((v) => fold(v).includes(key)));
+/** Narrows a query joined to `patients as p` by name, code or phone. */
+function forPatient(builder, term) {
+  if (!fold(term)) return builder;
+  return builder.where((eb) => eb.or(
+    ['p.full_name', 'p.patient_code', 'p.phone'].map((column) => foldedMatch(column, term)),
+  ));
 }
+
+const sum = (expression) => sql`COALESCE(SUM(${expression}), 0)`;
 
 router.get('/',
   query('from').optional({ values: 'falsy' }).isISO8601(),
@@ -57,62 +63,62 @@ router.get('/',
         .where('payments.tenant_id', '=', req.tenantId)
         .as('n');
 
-      let paymentQuery = db
+      const term = req.query.patient;
+
+      let paymentBase = db
         .selectFrom(numbered)
         .innerJoin('invoices as i', 'i.id', 'n.invoice_id')
         .innerJoin('patients as p', 'p.id', 'i.patient_id')
-        .innerJoin('payment_methods as m', 'm.id', 'n.payment_method_id')
-        .select(['n.id', 'n.invoice_id', 'i.invoice_number', 'i.patient_id', 'n.amount_dzd', 'n.payment_date',
-          'n.part', 'n.parts', 'm.method_key as payment_method', ...patientColumns]);
-      paymentQuery = between(paymentQuery, 'n.payment_date', from, to);
+        .innerJoin('payment_methods as m', 'm.id', 'n.payment_method_id');
+      paymentBase = forPatient(between(paymentBase, 'n.payment_date', from, to), term);
 
-      let refundQuery = db
+      let refundBase = db
         .selectFrom('credit_notes as c')
         .innerJoin('invoices as i', 'i.id', 'c.invoice_id')
         .innerJoin('patients as p', 'p.id', 'c.patient_id')
-        .select(['c.id', 'c.invoice_id', 'i.invoice_number', 'c.credit_note_number', 'c.amount_dzd',
-          'c.created_at', 'c.reason', ...patientColumns])
         .where('c.tenant_id', '=', req.tenantId)
         .where('c.kind', '=', 'refund');
-      refundQuery = between(refundQuery, 'c.created_at', from, to);
+      refundBase = forPatient(between(refundBase, 'c.created_at', from, to), term);
 
-      let invoiceQuery = db
+      let invoiceBase = db
         .selectFrom('invoices')
         .innerJoin('patients as p', 'p.id', 'invoices.patient_id')
-        .select(['invoices.id', 'invoices.invoice_number', 'invoices.patient_id', 'invoices.issue_date',
-          'invoices.total_dzd', 'invoices.reduced_amount_dzd', 'invoices.paid_amount_dzd',
-          'invoices.payment_status_key', BALANCE_SQL.as('balance_dzd'), ...patientColumns])
         .where('invoices.tenant_id', '=', req.tenantId)
         .where('invoices.payment_status_key', '!=', 'invoice.status.cancelled');
-      invoiceQuery = between(invoiceQuery, 'invoices.issue_date', from, to);
+      invoiceBase = forPatient(between(invoiceBase, 'invoices.issue_date', from, to), term);
+
+      const csv = req.query.format === 'csv';
+      const limit = listLimit();
+      // one row beyond the limit tells whether anything was left out; the export takes everything
+      const capped = (query) => (csv ? query : query.limit(limit + 1)).execute();
 
       const [paymentRows, refundRows, invoiceRows] = await Promise.all([
-        paymentQuery.orderBy('n.payment_date', 'desc').limit(LIMIT).execute(),
-        refundQuery.orderBy('c.created_at', 'desc').limit(LIMIT).execute(),
-        invoiceQuery.orderBy('invoices.issue_date', 'desc').limit(LIMIT).execute(),
+        capped(paymentBase
+          .select(['n.id', 'n.invoice_id', 'i.invoice_number', 'i.patient_id', 'n.amount_dzd', 'n.payment_date',
+            'n.part', 'n.parts', 'm.method_key as payment_method', ...patientColumns])
+          .orderBy('n.payment_date', 'desc')),
+        capped(refundBase
+          .select(['c.id', 'c.invoice_id', 'i.invoice_number', 'c.credit_note_number', 'c.amount_dzd',
+            'c.created_at', 'c.reason', ...patientColumns])
+          .orderBy('c.created_at', 'desc')),
+        csv ? [] : capped(invoiceBase
+          .select(['invoices.id', 'invoices.invoice_number', 'invoices.patient_id', 'invoices.issue_date',
+            'invoices.total_dzd', 'invoices.reduced_amount_dzd', 'invoices.paid_amount_dzd',
+            'invoices.payment_status_key', BALANCE_SQL.as('balance_dzd'), ...patientColumns])
+          .orderBy('invoices.issue_date', 'desc')),
       ]);
 
-      const payments = forPatient(paymentRows, req.query.patient)
-        .map((r) => ({ ...r, part: `${r.part}/${r.parts}` }));
-      const refunds = forPatient(refundRows, req.query.patient);
-      const invoices = forPatient(invoiceRows, req.query.patient);
+      const numberPart = (r) => ({ ...r, part: `${r.part}/${r.parts}` });
 
-      const total = (rows, pick) => money(rows.reduce((s, r) => s + Number(pick(r)), 0));
-      const received = total(payments, (r) => r.amount_dzd);
-      const refunded = total(refunds, (r) => r.amount_dzd);
-      const billed = total(invoices, (r) => Number(r.total_dzd) - Number(r.reduced_amount_dzd));
-      const paidOnBilled = total(invoices, (r) => r.paid_amount_dzd);
-      const outstanding = total(invoices, (r) => r.balance_dzd);
-
-      if (req.query.format === 'csv') {
+      if (csv) {
         const columns = ['date', 'patient_code', 'patient', 'invoice', 'instalment', 'method', 'amount_dzd'];
         const lines = [
-          ...payments.map((r) => ({
+          ...paymentRows.map(numberPart).map((r) => ({
             date: new Date(r.payment_date).toISOString().slice(0, 10), patient_code: r.patient_code,
             patient: sanitizeCsvValue(r.patient_name), invoice: r.invoice_number, instalment: r.part,
             method: r.payment_method, amount_dzd: Number(r.amount_dzd),
           })),
-          ...refunds.map((r) => ({
+          ...refundRows.map((r) => ({
             date: new Date(r.created_at).toISOString().slice(0, 10), patient_code: r.patient_code,
             patient: sanitizeCsvValue(r.patient_name), invoice: r.invoice_number,
             instalment: r.credit_note_number, method: 'refund', amount_dzd: -Number(r.amount_dzd),
@@ -121,6 +127,24 @@ router.get('/',
         return sendCsv(res, `\uFEFF${[columns.join(','), ...lines].join('\n')}`, 'cash-desk.csv');
       }
 
+      const [paid, returned, owed] = await Promise.all([
+        paymentBase.select([sum(sql`n.amount_dzd`).as('amount'), sql`COUNT(*)`.as('count')])
+          .executeTakeFirstOrThrow(),
+        refundBase.select(sum(sql`c.amount_dzd`).as('amount')).executeTakeFirstOrThrow(),
+        invoiceBase.select([
+          sum(sql`invoices.total_dzd - invoices.reduced_amount_dzd`).as('billed'),
+          sum(sql`invoices.paid_amount_dzd`).as('paid'),
+          sum(BALANCE_SQL).as('outstanding'),
+          sql`COUNT(*)`.as('count'),
+          sql`COUNT(*) FILTER (WHERE ${BALANCE_SQL} > 0)`.as('open'),
+        ]).executeTakeFirstOrThrow(),
+      ]);
+
+      const received = money(Number(paid.amount));
+      const refunded = money(Number(returned.amount));
+      const billed = money(Number(owed.billed));
+      const paidOnBilled = money(Number(owed.paid));
+
       res.json({
         from,
         to,
@@ -128,17 +152,22 @@ router.get('/',
           received_dzd: received,
           refunded_dzd: refunded,
           collected_dzd: money(received - refunded),
-          payment_count: payments.length,
+          payment_count: Number(paid.count),
           billed_dzd: billed,
           paid_on_billed_dzd: paidOnBilled,
-          outstanding_dzd: outstanding,
-          invoice_count: invoices.length,
-          outstanding_count: invoices.filter((r) => Number(r.balance_dzd) > 0).length,
+          outstanding_dzd: money(Number(owed.outstanding)),
+          invoice_count: Number(owed.count),
+          outstanding_count: Number(owed.open),
           collection_rate: billed > 0 ? money((paidOnBilled / billed) * 100) : 0,
         },
-        payments,
-        refunds,
-        invoices,
+        truncated: {
+          payments: paymentRows.length > limit,
+          refunds: refundRows.length > limit,
+          invoices: invoiceRows.length > limit,
+        },
+        payments: paymentRows.slice(0, limit).map(numberPart),
+        refunds: refundRows.slice(0, limit),
+        invoices: invoiceRows.slice(0, limit),
       });
     } catch (error) {
       next(error);

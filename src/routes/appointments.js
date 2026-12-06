@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, authorize, frontDesk } = require('../middleware/auth');
 const { consumeActMaterials } = require('../utils/stock');
 const { BillingError, sendBillingError, lockRequest, money } = require('../utils/billing');
 const { VALID_TOOTH_NUMBERS } = require('./treatments');
@@ -11,6 +11,9 @@ const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 const { emitToTenant } = require('../socket');
 const { foldedMatch } = require('../utils/search');
 
+const {
+  isActive, wantsOverlap, guardOverlap, bookingTransaction, sendOverlap, withOverride,
+} = require('../utils/appointmentOverlap');
 const router = express.Router();
 
 router.use(authenticate);
@@ -271,6 +274,33 @@ router.get('/:id',
   }
 );
 
+/**
+ * Re-checks the slot only when a change can create a clash: another dentist, start or length, or a
+ * cancelled / no-show booking coming back. Other edits of a double booking must stay possible.
+ */
+async function guardChange(trx, req, current, change) {
+  if (!isActive(change.status_key ?? current.status_key)) return [];
+
+  const dentistId = change.dentist_id || current.dentist_id;
+  const duration = change.duration_minutes || current.duration_minutes;
+  const date = change.appointment_date || current.appointment_date;
+  let moved = dentistId !== current.dentist_id || Number(duration) !== Number(current.duration_minutes);
+  if (!moved && change.appointment_date) {
+    // compared by the database, which also parses the new value; clients may drop the seconds
+    const row = await trx
+      .selectFrom('appointments')
+      .select(sql`date_trunc('minute', appointment_date) <> date_trunc('minute', ${change.appointment_date}::timestamptz)`
+        .as('moved'))
+      .where('id', '=', current.id)
+      .executeTakeFirstOrThrow();
+    moved = row.moved;
+  }
+  if (!moved && isActive(current.status_key)) return [];
+
+  return guardOverlap(trx, req.tenantId, { dentistId, date, duration, excludeId: current.id },
+    wantsOverlap(req.body));
+}
+
 // Create appointment
 router.post('/',
   body('patient_id').isUUID(),
@@ -278,6 +308,7 @@ router.post('/',
   body('category_id').optional({ nullable: true }).isUUID(),
   body('appointment_date').isISO8601(),
   body('duration_minutes').isInt({ min: 1, max: 480 }),
+  body('allow_overlap').optional().isBoolean(),
   async (req, res, next) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -293,25 +324,10 @@ router.post('/',
         }
       }
 
-      // Use transaction with SERIALIZABLE isolation to prevent race conditions
-      const appointment = await db.transaction().execute(async (trx) => {
-        await sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`.execute(trx);
-
-        const hasOverlap = await trx
-          .selectFrom('appointments')
-          .select('appointments.id')
-          .where('dentist_id', '=', dentist_id)
-          .where('tenant_id', '=', req.tenantId)
-          .where('appointment_date', '<', sql`${appointment_date}::timestamptz + (${duration_minutes} || ' minutes')::interval`)
-          .where(sql`${appointment_date}::timestamptz`, '<', sql`appointment_date + (duration_minutes || ' minutes')::interval`)
-          .where('status_key', 'not in', ['appt.status.cancelled', 'appt.status.no_show'])
-          .executeTakeFirst();
-
-        if (hasOverlap) {
-          const err = new Error('APPOINTMENT_OVERLAP');
-          err.statusCode = 409;
-          throw err;
-        }
+      let overridden = [];
+      const appointment = await bookingTransaction(db, async (trx) => {
+        overridden = await guardOverlap(trx, req.tenantId,
+          { dentistId: dentist_id, date: appointment_date, duration: duration_minutes }, wantsOverlap(req.body));
 
         return await trx
           .insertInto('appointments')
@@ -337,7 +353,7 @@ router.post('/',
           entityType: 'appointments',
           entityId: appointment.id,
           tenantId: req.tenantId,
-          newValues: appointment
+          newValues: withOverride(appointment, overridden)
         }, db);
       }
 
@@ -349,9 +365,7 @@ router.post('/',
 
       res.status(201).json(appointment);
     } catch (error) {
-      if (error.statusCode) {
-        return res.status(error.statusCode).json({ error: 'appointment.error.overlap' });
-      }
+      if (sendOverlap(res, error)) return;
       next(error);
     }
   }
@@ -365,6 +379,7 @@ router.patch('/:id',
   body('category_id').optional({ nullable: true }).isUUID(),
   body('appointment_date').optional().isISO8601(),
   body('duration_minutes').optional().isInt({ min: 1, max: 480 }),
+  body('allow_overlap').optional().isBoolean(),
   body('status_key').optional().isIn([
     'appt.status.scheduled', 'appt.status.confirmed', 'appt.status.in_progress',
     'appt.status.completed', 'appt.status.cancelled', 'appt.status.no_show'
@@ -412,28 +427,11 @@ router.patch('/:id',
       if (notes !== undefined) updateData.notes = notes;
       updateData.updated_at = new Date();
 
-      const targetDentistId = dentist_id || currentAppointment.dentist_id;
-      const targetDate = appointment_date || currentAppointment.appointment_date;
-      const targetDuration = duration_minutes || currentAppointment.duration_minutes;
-
-      const appointment = await db.transaction().execute(async (trx) => {
-        const hasOverlap = await trx
-          .selectFrom('appointments')
-          .select('appointments.id')
-          .where('dentist_id', '=', targetDentistId)
-          .where('tenant_id', '=', req.tenantId)
-          .where('id', '!=', req.params.id)
-          .where('appointment_date', '<', sql`${targetDate}::timestamptz + (${targetDuration} || ' minutes')::interval`)
-          .where(sql`${targetDate}::timestamptz`, '<', sql`appointment_date + (duration_minutes || ' minutes')::interval`)
-          .where('status_key', 'not in', ['appt.status.cancelled', 'appt.status.no_show'])
-          .forUpdate()
-          .executeTakeFirst();
-
-        if (hasOverlap) {
-          const err = new Error('APPOINTMENT_OVERLAP');
-          err.statusCode = 409;
-          throw err;
-        }
+      let overridden = [];
+      const appointment = await bookingTransaction(db, async (trx) => {
+        overridden = await guardChange(trx, req, currentAppointment, {
+          dentist_id, appointment_date, duration_minutes, status_key,
+        });
 
         return await trx
           .updateTable('appointments')
@@ -452,7 +450,7 @@ router.patch('/:id',
           entityId: appointment.id,
           tenantId: req.tenantId,
           oldValues: currentAppointment,
-          newValues: appointment
+          newValues: withOverride(appointment, overridden)
         }, db);
       }
 
@@ -464,9 +462,7 @@ router.patch('/:id',
 
       res.json(appointment);
     } catch (error) {
-      if (error.statusCode) {
-        return res.status(error.statusCode).json({ error: 'appointment.error.overlap' });
-      }
+      if (sendOverlap(res, error)) return;
       next(error);
     }
   }
@@ -478,6 +474,7 @@ router.patch('/:id/status',
     'appt.status.scheduled', 'appt.status.confirmed', 'appt.status.in_progress',
     'appt.status.completed', 'appt.status.cancelled', 'appt.status.no_show'
   ]),
+  body('allow_overlap').optional().isBoolean(),
   async (req, res, next) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -498,16 +495,21 @@ router.patch('/:id/status',
         return res.status(404).json({ error: 'appointment.error.not_found' });
       }
 
-      const appointment = await db
-        .updateTable('appointments')
-        .set({
-          status_key,
-          updated_at: new Date()
-        })
-        .where('id', '=', req.params.id)
-        .where('tenant_id', '=', req.tenantId)
-        .returningAll()
-        .executeTakeFirst();
+      let overridden = [];
+      const appointment = await bookingTransaction(db, async (trx) => {
+        overridden = await guardChange(trx, req, currentAppointment, { status_key });
+
+        return await trx
+          .updateTable('appointments')
+          .set({
+            status_key,
+            updated_at: new Date()
+          })
+          .where('id', '=', req.params.id)
+          .where('tenant_id', '=', req.tenantId)
+          .returningAll()
+          .executeTakeFirst();
+      });
 
       // Log the status update
       if (req.audit) {
@@ -517,12 +519,13 @@ router.patch('/:id/status',
           entityId: appointment.id,
           tenantId: req.tenantId,
           oldValues: { status_key: currentAppointment.status_key },
-          newValues: { status_key: appointment.status_key }
+          newValues: withOverride({ status_key: appointment.status_key }, overridden)
       }, db);
       }
 
       res.json(appointment);
     } catch (error) {
+      if (sendOverlap(res, error)) return;
       next(error);
     }
   }
@@ -530,6 +533,7 @@ router.patch('/:id/status',
 
 // Delete appointment
 router.delete('/:id',
+  frontDesk,
   param('id').isUUID(),
   async (req, res, next) => {
     const errors = validationResult(req);
