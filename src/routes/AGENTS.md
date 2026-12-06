@@ -31,7 +31,7 @@ Express route handlers for the API: authenticated entity and workflow modules + 
 - `purchaseOrders.js` — Purchase order CRUD
 - `reports.js` — Aggregated report endpoints
 - `treatmentPlans.js` — Treatment plan CRUD with status workflow; `billing_mode` `per_act` (default) or `package` with `agreed_total_dzd`; `POST /:id/invoice` creates the single invoice of a package plan
-- `treatments.js` — Treatment record CRUD with bill-of-materials stock depletion on `clinical_act_id` (`utils/stock.js`: never below zero, shortages reported, reversed on delete); billed treatments cannot be deleted or repriced (`treatment.error.billed`); `POST /:id/exclude-billing` (reception/admin); `GET /categories`
+- `treatments.js` — Treatment record CRUD (`POST` requires `patient_id`, `dentist_id`, `treatment_date`, else `400 validation.error`) with bill-of-materials stock depletion on `clinical_act_id` (`utils/stock.js`: never below zero, shortages reported, reversed on delete); billed treatments cannot be deleted or repriced (`treatment.error.billed`); `POST /:id/exclude-billing` (reception/admin); `GET /categories`
 - `users.js` — User/staff account CRUD (admin-only except the dentist list below, incl. `PATCH /:id/password` to reset someone else's password); create / role change / status change call `syncDentistHours` so dentists' `working_hours` follow the clinic hours
 - `webBookings.js` — Staged web booking requests: `GET /`, `GET /pending-count`, `GET /:id`, `GET /:id/matches` (patients on the phone number), `POST /:id/approve` (`patient_id` or `create_new`; several matches without a choice → 409 `web_booking.error.multiple_patients`), `POST /:id/reject`
 - `xrays.js` — X-ray image CRUD
