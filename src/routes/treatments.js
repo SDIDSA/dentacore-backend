@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, authorize, clinicalStaff } = require('../middleware/auth');
 const { consumeActMaterials, reverseTreatmentStock } = require('../utils/stock');
 const { isBilled } = require('../utils/billing');
 const conflictResolution = require('../middleware/conflictResolution');
@@ -308,9 +308,10 @@ router.get('/:id',
 
 // Create treatment record
 router.post('/',
-  body('patient_id').optional().isUUID(),
-  body('dentist_id').optional().isUUID(),
-  body('treatment_date').optional().isISO8601(),
+  clinicalStaff,
+  body('patient_id').isUUID(),
+  body('dentist_id').isUUID(),
+  body('treatment_date').isISO8601(),
   body('diagnosis').notEmpty(),
   body('treatment_performed').notEmpty(),
   body('estimated_cost_dzd').isFloat({ min: 0 }),
@@ -425,6 +426,7 @@ router.post('/:id/exclude-billing',
 
 // Update treatment record
 router.patch('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   body('patient_id').optional().isUUID(),
   body('dentist_id').optional().isUUID(),
@@ -541,6 +543,7 @@ router.patch('/:id',
 
 // Delete treatment record
 router.delete('/:id',
+  clinicalStaff,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

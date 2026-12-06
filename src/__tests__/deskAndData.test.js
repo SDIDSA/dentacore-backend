@@ -114,6 +114,51 @@ describe('cash desk', () => {
     expect(Number(closed.body.expected_cash_dzd)).toBe(5100);
     expect(Number(closed.body.discrepancy_dzd)).toBe(-100);
   });
+
+  it('adds up and filters the whole range even when the lists are cut', async () => {
+    const other = await post('/api/v1/patients', {
+      full_name: `Zoubida Limite ${stamp}`, date_of_birth: '1965-04-04', gender: 'patient.gender.female',
+      phone: `+2135${stamp}`,
+    });
+    for (const amount of [100, 200, 300]) {
+      const res = await post('/api/v1/checkout', {
+        client_request_id: crypto.randomUUID(), patient_id: other.body.id,
+        extra_lines: [{ description: 'Limit line', quantity: 1, unit_price_dzd: 1000 }],
+        payment: { amount_dzd: amount, payment_method_key: 'pay.method.cash' },
+      });
+      expect(res.statusCode).toBe(201);
+    }
+    // a newer payment of someone else: with the filter applied after the cut, older rows were lost
+    expect((await post('/api/v1/checkout', {
+      client_request_id: crypto.randomUUID(), patient_id: patientId,
+      extra_lines: [{ description: 'Newer line', quantity: 1, unit_price_dzd: 50 }],
+      payment: { amount_dzd: 50, payment_method_key: 'pay.method.cash' },
+    })).statusCode).toBe(201);
+
+    process.env.CASH_DESK_LIST_LIMIT = '2';
+    try {
+      const url = `/api/v1/reports/cash-desk?patient=${encodeURIComponent(`limite zoubida ${stamp}`)}`;
+      const report = (await get(url)).body;
+      expect(report.totals).toMatchObject({
+        received_dzd: 600, payment_count: 3, billed_dzd: 3000, paid_on_billed_dzd: 600,
+        outstanding_dzd: 2400, invoice_count: 3, outstanding_count: 3, collection_rate: 20,
+      });
+      expect(report.payments).toHaveLength(2);
+      expect(report.invoices).toHaveLength(2);
+      expect(report.truncated).toEqual({ payments: true, refunds: false, invoices: true });
+
+      const all = (await get('/api/v1/reports/cash-desk')).body;
+      expect(all.payments).toHaveLength(2);
+      expect(all.totals.payment_count).toBeGreaterThan(3);
+
+      const csv = await get(`${url}&format=csv`);
+      expect(csv.text.trim().split(/\r?\n/)).toHaveLength(4);
+    } finally {
+      delete process.env.CASH_DESK_LIST_LIMIT;
+    }
+    expect((await get('/api/v1/reports/cash-desk')).body.truncated)
+      .toEqual({ payments: false, refunds: false, invoices: false });
+  });
 });
 
 describe('drug catalog', () => {

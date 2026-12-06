@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, adminOnly, frontDesk } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -195,7 +195,7 @@ router.get('/phone-matches', async (req, res, next) => {
 });
 
 // Export patients as CSV
-router.get('/export', async (req, res, next) => {
+router.get('/export', frontDesk, async (req, res, next) => {
   try {
     const patients = await db
       .selectFrom('patients')
@@ -552,39 +552,62 @@ router.patch('/:id/status',
   }
 );
 
-// Delete patient
-router.delete('/:id', async (req, res, next) => {
+// What makes a patient record part of the clinical history: such a patient is archived, not deleted
+const CLINICAL_RECORDS = [
+  'treatment_records', 'prescriptions', 'treatment_plans', 'xrays', 'odontogram_conditions',
+];
+
+async function deletionRefusal(trx, tenantId, patientId) {
+  const owned = (table) => trx
+    .selectFrom(table)
+    .select(`${table}.id`)
+    .where(`${table}.patient_id`, '=', patientId)
+    .where(`${table}.tenant_id`, '=', tenantId);
+
+  // invoices (and the credit notes hanging off them) are ON DELETE RESTRICT
+  if (await owned('invoices').limit(1).executeTakeFirst()) return 'patient.error.has_invoices';
+  for (const table of CLINICAL_RECORDS) {
+    if (await owned(table).limit(1).executeTakeFirst()) return 'patient.error.has_records';
+  }
+  // locked so that a visit cannot be completed between this check and the delete
+  const appointments = await owned('appointments').select('appointments.status_key').forUpdate().execute();
+  return appointments.some((a) => a.status_key === 'appt.status.completed')
+    ? 'patient.error.has_records' : null;
+}
+
+// Delete patient: only an empty record (a duplicate, a mistake)
+router.delete('/:id', adminOnly, async (req, res, next) => {
   try {
     const patientId = req.params.id;
 
-    const patient = await db
-      .selectFrom('patients')
-      .selectAll()
-      .where('id', '=', patientId)
-      .where('tenant_id', '=', req.tenantId)
-      .executeTakeFirst();
+    const { patient, refusal } = await db.transaction().execute(async (trx) => {
+      // the lock also holds back new records, which must reference this row
+      const found = await trx
+        .selectFrom('patients')
+        .selectAll()
+        .where('id', '=', patientId)
+        .where('tenant_id', '=', req.tenantId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!found) return {};
+
+      const reason = await deletionRefusal(trx, req.tenantId, patientId);
+      if (!reason) {
+        await trx
+          .deleteFrom('patients')
+          .where('id', '=', patientId)
+          .where('tenant_id', '=', req.tenantId)
+          .execute();
+      }
+      return { patient: found, refusal: reason };
+    });
 
     if (!patient) {
       return res.status(404).json({ error: 'patient.error.not_found' });
     }
-
-    // Check for invoices before deleting (due to ON DELETE RESTRICT)
-    const hasInvoices = await db
-      .selectFrom('invoices')
-      .select('id')
-      .where('patient_id', '=', patientId)
-      .where('tenant_id', '=', req.tenantId)
-      .executeTakeFirst();
-
-    if (hasInvoices) {
-      return res.status(400).json({ error: 'patient.error.has_invoices' });
+    if (refusal) {
+      return res.status(400).json({ error: refusal });
     }
-
-    await db
-      .deleteFrom('patients')
-      .where('id', '=', patientId)
-      .where('tenant_id', '=', req.tenantId)
-      .execute();
 
     // Log the deletion
     patient.status_key = 'patient.status.deleted';
@@ -781,6 +804,7 @@ router.get('/:id/detail', async (req, res, next) => {
 
 // Import patients from CSV
 router.post('/import',
+  frontDesk,
   require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }).single('file'),
   async (req, res, next) => {
     try {

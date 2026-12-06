@@ -96,7 +96,7 @@ Generated on first run; edit then restart. Never commit or share it.
 | `PORT` / `DB_HOST` / `DB_PORT` | managed by the prod scripts (4000 / 127.0.0.1 / 5434) |
 | `DB_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET` | generated — rotating a JWT secret logs everyone out |
 | `CORS_ORIGIN` | only needed for a cross-origin web front-end; the site, portal and desktop client don't need it |
-| `CLOUDINARY_CLOUD_NAME` / `_API_KEY` / `_API_SECRET` | required for X-ray / media uploads |
+| `CLOUDINARY_CLOUD_NAME` / `_API_KEY` / `_API_SECRET` | required for X-ray / media uploads. Not shipped in the zip: set them once after the first install (upgrades keep `.env`) |
 | `SMTP_*` | required for appointment reminder emails (24 h ahead, to patients with an email). There is no SMS provider: phone-only patients get no reminder (logged as `failed`) |
 | `ERROR_WEBHOOK_URL` | optional Slack/Discord webhook for production 500s |
 | `JWT_EXPIRES_IN` / `JWT_REFRESH_EXPIRES_IN` | default `24h` / `7d` |
@@ -147,6 +147,21 @@ with `.prod-tools\pgsql\bin\*.exe` and a dump from `C:\ProgramData\Sera\backups`
 Test a restore on a scratch box before go-live, not during an incident.
 
 ## Updating
+
+From the Windows build PC (repository checkout, your SSH key for the server):
+
+```powershell
+.\deploy-server.ps1 -DryRun   # tests, package, secret check; the server is not contacted
+.\deploy-server.ps1           # the same, then upload, back up, install, verify
+```
+
+It needs committed changes, keeps a database dump (`pre-<version>-<time>.dump`) and a copy of the
+installed code in `/var/backups/sera`, fails on a schema or seed warning or a dead service, and then
+puts the previous code back. It never restores the database and never reads the server's `.env`.
+Output stays on the server in `/opt/sera-deploy/*.log`. The server address (`user@host`) comes from
+`-Server`, `SERA_DEPLOY_SERVER` or the untracked file `.deploy-server`. The first install stays manual.
+
+By hand, on the server:
 
 ```bash
 sudo -u sera APP_DIR=/opt/sera-backend bash /opt/sera-backend/deploy/backup.sh   # fresh dump first

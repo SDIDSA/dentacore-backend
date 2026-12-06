@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, adminOnly } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -647,6 +647,7 @@ router.patch('/:id/receive',
 
 // Delete purchase order (only if draft)
 router.delete('/:id',
+  adminOnly,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

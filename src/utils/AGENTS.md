@@ -5,6 +5,7 @@ Shared utility modules used across routes and services.
 
 ## Ownership
 - `csv.js` — CSV generation and parsing utilities (used for patient import/export)
+- `appointmentOverlap.js` — Staff double-booking guard: what counts as active, when a change needs checking, the serializable booking transaction (retried on serialization failure), the 409 answer and the override audit note
 - `billing.js` — Shared billing core: unbilled-work definition, billable-treatment locking, invoice/payment creation, patient billing summary, request-id locking
 - `cashSession.js` — Open register lookup and drawer math (float + cash in − cash expenses − cash refunds)
 - `stock.js` — Bill-of-materials consumption and reversal

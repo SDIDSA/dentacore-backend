@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, adminOnly } = require('../middleware/auth');
 const conflictResolution = require('../middleware/conflictResolution');
 const { sql } = require('kysely');
 const db = require('../config/database');
@@ -396,6 +396,7 @@ router.patch('/items/:id',
 
 // Delete inventory item
 router.delete('/items/:id',
+  adminOnly,
   param('id').isUUID(),
   async (req, res, next) => {
     try {
@@ -798,6 +799,7 @@ router.patch('/categories/:id',
 
 // Delete inventory category (tenant-specific only)
 router.delete('/categories/:id',
+  adminOnly,
   param('id').isUUID(),
   async (req, res, next) => {
     try {
@@ -1129,6 +1131,7 @@ router.patch('/suppliers/:id',
 
 // Delete inventory supplier
 router.delete('/suppliers/:id',
+  adminOnly,
   param('id').isUUID(),
   async (req, res, next) => {
     try {

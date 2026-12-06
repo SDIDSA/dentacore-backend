@@ -342,11 +342,9 @@ CREATE INDEX IF NOT EXISTS idx_appt_date ON appointments(tenant_id, appointment_
 CREATE INDEX IF NOT EXISTS idx_appt_status ON appointments(tenant_id, status_key);
 CREATE INDEX IF NOT EXISTS idx_appt_dentist_date ON appointments(tenant_id, dentist_id, appointment_date);
 
--- One active appointment per dentist per exact start time (public portal race guard).
--- Cancelled / no-show / soft-deleted rows free the slot again.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_active_slot
-    ON appointments(dentist_id, appointment_date)
-    WHERE status_key NOT IN ('appt.status.cancelled', 'appt.status.no_show');
+-- Staff may knowingly double-book a dentist, so the slot is not unique. Unconfirmed clashes are
+-- refused by the API (utils/appointmentOverlap.js); portal races by uq_web_booking_pending_slot.
+DROP INDEX IF EXISTS uq_appt_active_slot;
 
 -- ============================================================================
 -- 8.5 WORKING HOURS (Tenant-Scoped, public booking availability)

@@ -11,8 +11,8 @@
 //   POST /:clinic/bookings   guest booking -> patient stub + appointment
 //
 // Abuse controls: strictMutationLimiter (10/min/IP, safe methods skip) on the
-// whole router under apiLimiter (60/min), duplicate-phone guard, one-active-
- // appointment-per-slot enforced by uq_appt_active_slot in the schema.
+// whole router under apiLimiter (60/min), duplicate-phone guard, one pending
+// request per slot enforced by uq_web_booking_pending_slot in the schema.
 
 const express = require('express');
 const { body, query } = require('express-validator');

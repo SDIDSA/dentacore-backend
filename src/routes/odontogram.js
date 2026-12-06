@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, validationResult } = require('express-validator');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, clinicalStaff } = require('../middleware/auth');
 const { sql } = require('kysely');
 const db = require('../config/database');
 
@@ -59,6 +59,7 @@ function determineStatus(treatments, xrays) {
 
 // Add or update a tooth condition (direct condition payload)
 router.post('/condition',
+  clinicalStaff,
   body('patient_id').isUUID(),
   body('tooth_number').isIn(FDI_TEETH),
   body('condition').isString().notEmpty(),
@@ -228,6 +229,7 @@ router.get('/:patientId',
 
 // Add or update a tooth condition note
 router.put('/:patientId/tooth/:toothNumber',
+  clinicalStaff,
   param('patientId').isUUID(),
   param('toothNumber').isIn(FDI_TEETH),
   body('condition').isString().notEmpty(),
@@ -290,6 +292,7 @@ router.put('/:patientId/tooth/:toothNumber',
 
 // Remove a tooth condition
 router.delete('/:patientId/tooth/:toothNumber',
+  clinicalStaff,
   param('patientId').isUUID(),
   param('toothNumber').isIn(FDI_TEETH),
   async (req, res, next) => {

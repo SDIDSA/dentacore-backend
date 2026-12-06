@@ -7,6 +7,9 @@ const db = require('../config/database');
 const { emitToTenant } = require('../socket');
 const { parsePagination, wrapPaginatedResponse } = require('../utils/paginate');
 
+const {
+  wantsOverlap, guardOverlap, bookingTransaction, sendOverlap, withOverride,
+} = require('../utils/appointmentOverlap');
 const router = express.Router();
 
 router.use(authenticate);
@@ -196,6 +199,7 @@ router.post(
   param('id').isUUID(),
   body('patient_id').optional().isUUID(),
   body('create_new').optional().isBoolean(),
+  body('allow_overlap').optional().isBoolean(),
   body('dentist_id').optional().isUUID(),
   body('category_id').optional().isUUID(),
   body('notes').optional().isString(),
@@ -226,8 +230,12 @@ router.post(
       const targetCategoryId = category_id !== undefined ? category_id : booking.category_id;
       const targetNotes = notes !== undefined ? notes : booking.notes;
 
-      const result = await db.transaction().execute(async (trx) => {
-        await sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`.execute(trx);
+      let overridden = [];
+      const result = await bookingTransaction(db, async (trx) => {
+        // staff may have filled the slot since the guest asked for it
+        overridden = await guardOverlap(trx, req.tenantId, {
+          dentistId: targetDentistId, date: booking.appointment_date, duration: booking.duration_minutes,
+        }, wantsOverlap(req.body));
 
         // 1. Resolve or create patient
         let patientToUse;
@@ -341,7 +349,8 @@ router.post(
           entityType: 'web_bookings',
           entityId: result.booking.id,
           tenantId: req.tenantId,
-          newValues: { status_key: 'web_booking.status.approved', appointment_id: result.appointment.id }
+          newValues: withOverride(
+            { status_key: 'web_booking.status.approved', appointment_id: result.appointment.id }, overridden)
         });
       }
 
@@ -350,6 +359,7 @@ router.post(
 
       res.json(result);
     } catch (err) {
+      if (sendOverlap(res, err)) return;
       if (err.candidates) {
         return res.status(409).json({ error: 'web_booking.error.multiple_patients', candidates: err.candidates });
       }

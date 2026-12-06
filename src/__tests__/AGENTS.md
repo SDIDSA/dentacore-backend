@@ -4,6 +4,11 @@
 Jest test suite for backend API endpoints, RBAC, multi-tenancy, and business logic.
 
 ## Ownership
+- `appointmentOverlap.test.js` — Double booking: conflict answer, override, later edits, revival, web approval, simultaneous requests
+- `treatmentRequired.test.js` — `POST /treatments` answers 400, not 500, when a required field is missing
+- `packageBackend.test.js` — Server zip holds nothing from the developer `.env` (Windows only, no database)
+- `rbacClinical.test.js` — Write-role matrix per role and patient deletion refusals
+- `dentistDirectory.test.js` — Dentist list for non-admins: contents, hidden fields, what stays admin-only
 - `api.test.js` — General API endpoint tests (CRUD for core entities)
 - `actBilling.test.js` — Price list, visit completion, checkout, package plans, stock warnings
 - `billingSafety.test.js` — Overpayment, cancellation, immutable ledger, credit notes, register guards
@@ -31,7 +36,7 @@ Jest test suite for backend API endpoints, RBAC, multi-tenancy, and business log
 ## Work Guidance
 
 ## Verification
-- `npm test` from project root runs the full Jest suite (325 passing across 28 files)
+- `npm test` from project root runs the full Jest suite (482 passing across 31 files)
 - `crossTenantIsolation.test.js` also covers invoice line-item `treatment_record_id` and treatments.js reference tenancy (regression tests for the guards added pre-delivery)
 
 ## Child DOX Index
