@@ -252,6 +252,11 @@ if ($FIRST_RUN) {
     Write-Step ".env already exists, skipping creation"
 }
 
+# the zip carries no media account: each server gets its own (kept across upgrades)
+if ((Get-EnvValue $ENV_FILE "CLOUDINARY_API_SECRET") -in @($null, "", "change_me")) {
+    Write-Sub "WARNING: CLOUDINARY_* not set in .env - X-ray and media uploads will fail until you set them and restart"
+}
+
 # ── apply explicit -Port to .env ────────────────────────────────
 Set-EnvValue $ENV_FILE "PORT" "$Port"
 Set-EnvValue $ENV_FILE "DB_HOST" "127.0.0.1"

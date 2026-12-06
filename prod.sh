@@ -310,6 +310,11 @@ fi
 
 chmod 600 .env   # secrets: owner-only on every run (also fixes older installs)
 
+# the zip carries no media account: each server gets its own (kept across upgrades)
+if grep -qE '^CLOUDINARY_API_SECRET=(change_me)?[[:space:]]*$' .env; then
+  echo "   WARNING: CLOUDINARY_* not set in .env - X-ray and media uploads will fail until you set them and restart"
+fi
+
 # force local PG settings
 sed -i "s/^DB_HOST=.*/DB_HOST=127.0.0.1/" .env 2>/dev/null || echo "DB_HOST=127.0.0.1" >> .env
 sed -i "s/^DB_PORT=.*/DB_PORT=${PG_PORT}/" .env 2>/dev/null || echo "DB_PORT=${PG_PORT}" >> .env

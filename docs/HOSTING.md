@@ -96,7 +96,7 @@ Generated on first run; edit then restart. Never commit or share it.
 | `PORT` / `DB_HOST` / `DB_PORT` | managed by the prod scripts (4000 / 127.0.0.1 / 5434) |
 | `DB_PASSWORD`, `JWT_SECRET`, `JWT_REFRESH_SECRET` | generated — rotating a JWT secret logs everyone out |
 | `CORS_ORIGIN` | only needed for a cross-origin web front-end; the site, portal and desktop client don't need it |
-| `CLOUDINARY_CLOUD_NAME` / `_API_KEY` / `_API_SECRET` | required for X-ray / media uploads |
+| `CLOUDINARY_CLOUD_NAME` / `_API_KEY` / `_API_SECRET` | required for X-ray / media uploads. Not shipped in the zip: set them once after the first install (upgrades keep `.env`) |
 | `SMTP_*` | required for appointment reminder emails (24 h ahead, to patients with an email). There is no SMS provider: phone-only patients get no reminder (logged as `failed`) |
 | `ERROR_WEBHOOK_URL` | optional Slack/Discord webhook for production 500s |
 | `JWT_EXPIRES_IN` / `JWT_REFRESH_EXPIRES_IN` | default `24h` / `7d` |

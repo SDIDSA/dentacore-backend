@@ -5,6 +5,7 @@ Jest test suite for backend API endpoints, RBAC, multi-tenancy, and business log
 
 ## Ownership
 - `appointmentOverlap.test.js` — Double booking: conflict answer, override, later edits, revival, web approval, simultaneous requests
+- `packageBackend.test.js` — Server zip holds nothing from the developer `.env` (Windows only, no database)
 - `rbacClinical.test.js` — Write-role matrix per role and patient deletion refusals
 - `dentistDirectory.test.js` — Dentist list for non-admins: contents, hidden fields, what stays admin-only
 - `api.test.js` — General API endpoint tests (CRUD for core entities)
