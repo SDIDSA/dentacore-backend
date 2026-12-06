@@ -70,6 +70,9 @@ web_modules/
 .env.*
 !.env.example
 
+# deploy-server.ps1 target (user@host)
+.deploy-server
+
 # parcel-bundler cache (https://parceljs.org/)
 .cache
 .parcel-cache
